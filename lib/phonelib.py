@@ -295,12 +295,20 @@ def _pending_dir():
 def _inbox_dir():
     return _subdir("inbox")
 
-def new_request(session_id, options=None, message_id=None):
-    """Register a pending request; returns its rid."""
+def new_request(session_id, options=None, message_id=None, timeout=None):
+    """Register a pending request; returns its rid.
+
+    timeout, when given, bounds this request's lifetime: prune_stale honors
+    the per-request expiry instead of the pruning process's own config
+    horizon (other processes may run with a very different reply_timeout,
+    and must never delete someone else's live pending)."""
     rid = uuid.uuid4().hex[:10]
+    created = time.time()
     _atomic_write(_pending_dir() / f"{rid}.json", json.dumps(
         {"id": rid, "session": session_id, "options": list(options or []),
-         "created": time.time(), "message_id": message_id}), 0o600)
+         "created": created, "message_id": message_id,
+         "expires": created + timeout if timeout is not None else None}),
+        0o600)
     return rid
 
 def set_request_message_id(rid, message_id):
@@ -493,13 +501,44 @@ def _sweep_json(files, key, horizon, now):
             except OSError:
                 pass
 
+def _prune_pending(files, horizon, now):
+    """Pendings carry their own lifetime when created with a timeout: the
+    pruning process's config horizon must never delete a live pending owned
+    by a process waiting longer (its reply_timeout may be much larger than
+    ours). Pendings without a numeric expiry (legacy/corrupt) fall back to
+    the created-vs-horizon rule; poisoned files are dropped outright."""
+    for f in files:
+        try:
+            e = json.loads(f.read_text())
+        except ValueError:
+            e = None       # poisoned
+        except OSError:
+            continue       # transient; leave it alone
+        if isinstance(e, dict):
+            exp = e.get("expires")
+            if isinstance(exp, (int, float)):
+                drop = now > exp + 60  # grace: expiring != instantly dead
+            else:
+                created = e.get("created", now)
+                drop = (not isinstance(created, (int, float))
+                        or now - created > horizon)
+        else:
+            drop = True
+        if drop:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
 def prune_stale(cfg):
-    """Drop pending requests and orphaned inbox files older than 2x
-    reply_timeout, and session flags older than 7 days (never the global
-    flag). Poisoned state files are removed everywhere."""
+    """Drop pending requests past their own expiry (plus 60s grace) — or,
+    for pendings without one, older than 2x reply_timeout — plus orphaned
+    inbox files older than 2x reply_timeout and session flags older than 7
+    days (never the global flag). Poisoned state files are removed
+    everywhere."""
     now = time.time()
     horizon = 2 * cfg.get("reply_timeout", 540)
-    _sweep_json(_pending_dir().glob("*.json"), "created", horizon, now)
+    _prune_pending(_pending_dir().glob("*.json"), horizon, now)
     sess = data_dir() / "sessions"
     if sess.is_dir():
         # the sess-* glob can never match _global.json
@@ -684,7 +723,7 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
         cfg = load_config() if cfg is None else cfg
         tg = tg or Telegram(cfg["bot_token"])
         timeout = cfg["reply_timeout"] if timeout is None else timeout
-        rid = new_request(session_id, options=options)
+        rid = new_request(session_id, options=options, timeout=timeout)
         buttons, body = None, text
         if options:
             body += "\n\n" + "\n".join(f"{i+1}. {o}" for i, o in enumerate(options))

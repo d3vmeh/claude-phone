@@ -108,6 +108,22 @@ class TestAsk(AskTestCase):
                            cfg=self.cfg, tg=self.tg)
         self.assertEqual(out, "targeted")
 
+    def test_ask_stamps_per_request_expiry(self):
+        # ask's pending must carry its resolved timeout as an expiry so a
+        # foreign process's shorter reply_timeout cannot prune it mid-wait
+        seen = {}
+
+        def capture(fake):
+            f = next(iter((phonelib.data_dir() / "pending").glob("*.json")))
+            seen.update(json.loads(f.read_text()))
+            return [upd_message(1, 100, "ok")]
+
+        self.fake.script["sendMessage"] = [{"message_id": 1}]
+        self.fake.script["getUpdates"] = [capture]
+        out = phonelib.ask("s1", "q?", timeout=10, cfg=self.cfg, tg=self.tg)
+        self.assertEqual(out, "ok")
+        self.assertAlmostEqual(seen["expires"], seen["created"] + 10, delta=1)
+
     def test_timeout_zero_is_honored_not_upgraded_to_default(self):
         # an explicit 0 means "immediate deadline", not cfg["reply_timeout"]
         self.fake.script["sendMessage"] = [{"message_id": 9}]

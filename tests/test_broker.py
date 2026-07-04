@@ -27,9 +27,12 @@ def upd_callback(uid, chat, data):
                                "from": {"id": chat}}}
 
 def backdate(rid, secs):
+    """Shift a pending back in time (created and, when set, expires)."""
     f = phonelib.data_dir() / "pending" / f"{rid}.json"
     e = json.loads(f.read_text())
     e["created"] -= secs
+    if isinstance(e.get("expires"), (int, float)):
+        e["expires"] -= secs
     f.write_text(json.dumps(e))
 
 class BrokerTestCase(PhonelibTestCase):
@@ -528,6 +531,44 @@ class TestPruneStale(BrokerTestCase):
         self.assertFalse((sess_dir / "sess-old.json").exists())
         self.assertTrue((sess_dir / "sess-fresh.json").exists())
         self.assertTrue((sess_dir / "_global.json").exists())
+
+    def test_pending_with_own_expiry_survives_foreign_short_config(self):
+        # another process may run with a much smaller reply_timeout; its
+        # prune must not kill a live pending that owns a longer lifetime
+        # (e.g. a permission hook 130s into a legitimate 300s wait)
+        cfg_short = dict(self.cfg)
+        cfg_short["reply_timeout"] = 60  # horizon 120s < the 130s age below
+        rid = phonelib.new_request("perm-hook", timeout=300)
+        backdate(rid, 130)
+        phonelib.prune_stale(cfg_short)
+        self.assertTrue(self.pending_exists(rid))
+
+    def test_pending_past_own_expiry_pruned(self):
+        cfg_long = dict(self.cfg)
+        cfg_long["reply_timeout"] = 100000  # pruner horizon must not matter
+        rid = phonelib.new_request("perm-hook", timeout=300)
+        backdate(rid, 700)  # 400s past expires (>> 60s grace)
+        phonelib.prune_stale(cfg_long)
+        self.assertFalse(self.pending_exists(rid))
+
+    def test_pending_within_expiry_grace_kept(self):
+        rid = phonelib.new_request("perm-hook", timeout=300)
+        backdate(rid, 330)  # 30s past expires, inside the 60s grace
+        phonelib.prune_stale(self.cfg)
+        self.assertTrue(self.pending_exists(rid))
+
+    def test_pending_with_non_numeric_expiry_uses_legacy_horizon(self):
+        rid_fresh = phonelib.new_request("a")
+        rid_old = phonelib.new_request("b")
+        backdate(rid_old, 3000)  # > 2 * reply_timeout (1080s)
+        for rid in (rid_fresh, rid_old):
+            f = phonelib.data_dir() / "pending" / f"{rid}.json"
+            e = json.loads(f.read_text())
+            e["expires"] = "soon"  # corrupt: treated as absent
+            f.write_text(json.dumps(e))
+        phonelib.prune_stale(self.cfg)
+        self.assertTrue(self.pending_exists(rid_fresh))
+        self.assertFalse(self.pending_exists(rid_old))
 
     def test_prunes_orphaned_inbox_files(self):
         inbox = phonelib.data_dir() / "inbox"
