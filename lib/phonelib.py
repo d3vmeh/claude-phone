@@ -132,10 +132,15 @@ def load_config():
     return cfg
 
 def save_config(cfg):
+    """Persist cfg to config.json. Returns True on success, False on
+    failure (already logged) — callers with a user in front of them
+    (phone_ctl setup) must be able to report a token that did NOT stick."""
     try:
         _atomic_write(data_dir() / "config.json", json.dumps(cfg, indent=2), 0o600)
+        return True
     except OSError:
         log_error("save_config failed; config not persisted")
+        return False
 
 def _session_file(session_id):
     d = _subdir("sessions")
@@ -510,6 +515,28 @@ def _read_offset():
     except (ValueError, OSError):
         return 0
 
+def _offset_for_token(token):
+    """The persisted getUpdates offset, validated against the token it was
+    produced for. An offset is only meaningful for its own bot token (after
+    a token change it would skip or replay the new bot's queue), so it is
+    bound to a token fingerprint and reset to 0 — with the fingerprint file
+    rewritten — whenever the fingerprint no longer matches. Callers must
+    hold poll.lock."""
+    offset = _read_offset()
+    fp = hashlib.sha256((token or "").encode()).hexdigest()[:12]
+    fp_file = data_dir() / "offset.token"
+    try:
+        stored = fp_file.read_text().strip()
+    except OSError:
+        stored = None
+    if stored != fp:
+        offset = 0
+        try:
+            _atomic_write(fp_file, fp, 0o600)
+        except OSError:
+            log_error("offset.token not persisted")
+    return offset
+
 def _sweep_json(files, key, horizon, now):
     """Unlink files whose <key> timestamp is older than horizon. Poisoned
     files (non-JSON, non-dict, non-numeric timestamp) can never become
@@ -664,23 +691,7 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None, cleanup=True):
                 # waited for the lock; don't sit in a 25s long poll with it
                 if inbox.exists():
                     continue  # finally releases; loop top returns it
-                offset = _read_offset()
-                # The offset is only meaningful for the token that produced
-                # it: after a token change it would skip (or replay) the new
-                # bot's queue. Bind it to a token fingerprint and reset when
-                # the fingerprint no longer matches.
-                fp = hashlib.sha256((tg.token or "").encode()).hexdigest()[:12]
-                fp_file = data_dir() / "offset.token"
-                try:
-                    stored = fp_file.read_text().strip()
-                except OSError:
-                    stored = None
-                if stored != fp:
-                    offset = 0
-                    try:
-                        _atomic_write(fp_file, fp, 0o600)
-                    except OSError:
-                        log_error("offset.token not persisted")
+                offset = _offset_for_token(tg.token)
                 remaining = deadline - time.monotonic()
                 try:
                     updates = tg.get_updates(
@@ -752,12 +763,109 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None, cleanup=True):
         return take_inbox()
     return None
 
+def capture_first_chat(tg, timeout=60, cfg=None):
+    """Pairing primitive: wait for the FIRST message ANY chat sends the bot
+    and return (chat_id, first_name) — or None on timeout or TelegramError
+    (logged). first_name is "" when Telegram omits it.
+
+    Accepting any chat is deliberate: this IS the pairing step, before a
+    trusted chat_id exists. The caller decides whether to persist the
+    pairing; config is never modified here (cfg is accepted for signature
+    symmetry with the other high-level entry points).
+
+    Discipline shared with the reply broker: getUpdates allows ONE consumer
+    per token, so we poll only while holding the poll.lock flock —
+    non-blocking acquire, retried until the deadline (a live poller rarely
+    coexists with pairing, but must never be raced). The advanced offset
+    and its token fingerprint are maintained with the same helpers
+    wait_for_reply uses, so consumed updates are not redelivered to it.
+    """
+    deadline = time.monotonic() + timeout
+    lock_path = data_dir() / "poll.lock"
+    while time.monotonic() < deadline:
+        try:
+            lf = open(lock_path, "a")
+        except OSError:
+            time.sleep(0.5)
+            continue
+        locked = False
+        try:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError:
+                pass  # busy: another poller owns the slot; retry below
+            if locked:
+                offset = _offset_for_token(tg.token)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    # short slices (≤10s) so a lost race with the deadline
+                    # never overshoots it by a whole 25s long poll
+                    updates = tg.get_updates(
+                        offset + 1, timeout=min(10, max(1, int(remaining))))
+                except TelegramError as e:
+                    log_error(f"capture_first_chat: {e}")
+                    return None
+                found = None
+                for u in updates:
+                    if not isinstance(u, dict):
+                        continue
+                    uid = u.get("update_id")
+                    if isinstance(uid, int):
+                        offset = max(offset, uid)
+                    msg = u.get("message")
+                    if found is None and isinstance(msg, dict):
+                        chat_id = (msg.get("chat") or {}).get("id")
+                        if chat_id is not None:
+                            frm = msg.get("from") or {}
+                            found = (chat_id,
+                                     str(frm.get("first_name") or ""))
+                if updates:
+                    try:
+                        _atomic_write(data_dir() / "offset", str(offset),
+                                      0o600)
+                    except OSError:
+                        # unlike the reply broker, a redelivered pairing
+                        # message is harmless (no pending can double-consume
+                        # it), so keep the result and just log
+                        log_error("capture_first_chat: offset not persisted")
+                if found:
+                    return found
+        finally:
+            if locked:
+                try:
+                    fcntl.flock(lf, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            lf.close()
+        if not locked:
+            time.sleep(0.5)
+    return None
+
 # --- high-level API used by hooks and the MCP server -------------------------
 #
 # Everything here is fail-open: hooks must never crash a Claude session over a
 # phone problem, so these wrap all failures into log_error + a soft return.
 
 _fake_warned = False  # one CLAUDE_PHONE_FAKE diagnostic per process
+_datadir_logged = False  # one data-dir diagnostic per process
+
+def _log_data_dir_once():
+    """One line per process, on the first REAL send, naming the data dir.
+
+    Hooks run with CLAUDE_PLUGIN_DATA set by Claude Code, while /phone may
+    run via the Bash tool where it is unset — two different data dirs would
+    make /phone on silently ineffective. This breadcrumb in error.log lets
+    `/phone status` (which prints ITS resolved dir and the log tail) expose
+    the mismatch. Called from send_question (covering ask() and the MCP
+    server) and notify(); fake-mode traffic never reaches it.
+    """
+    global _datadir_logged
+    if not _datadir_logged:
+        _datadir_logged = True
+        log_error(f"phone traffic active; data dir: {data_dir()}")
 
 def _fake_mode():
     """True when the CLAUDE_PHONE_FAKE test seam is engaged.
@@ -841,6 +949,7 @@ def send_question(session_id, text, options=None, timeout=None, cfg=None,
     progress heartbeats and honor client cancellation between slices.
     """
     try:
+        _log_data_dir_once()
         cfg = load_config() if cfg is None else cfg
         tg = tg or Telegram(cfg["bot_token"])
         timeout = cfg["reply_timeout"] if timeout is None else timeout
@@ -920,6 +1029,7 @@ def notify(text, cfg=None, tg=None):
             pass
         return
     try:
+        _log_data_dir_once()
         cfg = load_config() if cfg is None else cfg
         tg = tg or Telegram(cfg["bot_token"])
         tg.send_message(cfg["chat_id"], text)

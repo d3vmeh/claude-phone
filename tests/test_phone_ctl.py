@@ -1,0 +1,321 @@
+"""Tests for scripts/phone_ctl.py (the /phone command), the pairing
+primitive phonelib.capture_first_chat, save_config's return value, the
+data-dir diagnostic, and commands/phone.md.
+
+phone_ctl runs as a real subprocess with an isolated CLAUDE_PLUGIN_DATA,
+exactly as commands/phone.md invokes it; CLAUDE_PHONE_FAKE makes notify()
+record to fake_notifies.jsonl instead of touching Telegram.
+"""
+import fcntl
+import json
+import os
+import stat
+import subprocess
+import sys
+import threading
+import time
+import unittest
+import urllib.error
+from pathlib import Path
+
+from tests.util import PhonelibTestCase, FakeUrlopen
+from lib import phonelib
+
+REPO = Path(__file__).resolve().parent.parent
+CTL = REPO / "scripts" / "phone_ctl.py"
+
+
+class CtlTestCase(PhonelibTestCase):
+    """Runs phone_ctl.py as a subprocess against this test's data dir."""
+
+    def run_ctl(self, *args, session=None, fake=False, env_extra=None):
+        env = dict(os.environ)
+        env["CLAUDE_PLUGIN_DATA"] = self._tmp.name
+        env.pop("CLAUDE_SESSION_ID", None)
+        env.pop("CLAUDE_PHONE_FAKE", None)
+        env.pop("CLAUDE_PHONE_FAKE_REPLY", None)
+        env.pop("CLAUDE_PLUGIN_OPTION_BOT_TOKEN", None)
+        if session is not None:
+            env["CLAUDE_SESSION_ID"] = session
+        if fake:
+            env["CLAUDE_PHONE_FAKE"] = "1"
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(CTL), *args],
+            capture_output=True, text=True, timeout=30, cwd=str(REPO),
+            env=env)
+
+    def seed_config(self, **extra):
+        cfg = {"bot_token": "TOK", "chat_id": 42}
+        cfg.update(extra)
+        phonelib.save_config(cfg)
+
+    def readonly_data_dir(self):
+        """A CLAUDE_PLUGIN_DATA path that cannot be created or written:
+        a nonexistent dir under a read-only parent. (Chmodding the data
+        dir itself is not enough: data_dir() re-tightens it to 0700.)"""
+        ro = Path(self._tmp.name) / "ro"
+        ro.mkdir()
+        ro.chmod(0o500)
+        self.addCleanup(ro.chmod, 0o700)
+        return str(ro / "data")
+
+
+class OnOffTest(CtlTestCase):
+    def test_on_unconfigured_exits_1_with_setup_instructions(self):
+        p = self.run_ctl("on", "--session", "s1")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("setup", p.stdout)
+        self.assertIn("BotFather", p.stdout)
+        self.assertFalse(phonelib.is_enabled("s1"))
+        self.assertFalse(phonelib.is_enabled(None))
+
+    def test_on_configured_with_session_arg(self):
+        self.seed_config()
+        p = self.run_ctl("on", "--session", "s1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(phonelib.is_enabled("s1"))
+        self.assertIn("s1", p.stdout)
+        self.assertIn(self._tmp.name, p.stdout)  # resolved data dir shown
+        self.assertIn("ask_on_phone", p.stdout)
+
+    def test_on_configured_with_session_env(self):
+        self.seed_config()
+        p = self.run_ctl("on", session="envsess")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(phonelib.is_enabled("envsess"))
+        self.assertIn("envsess", p.stdout)
+
+    def test_off_clears_flag(self):
+        self.seed_config()
+        phonelib.set_enabled("s1", True)
+        p = self.run_ctl("off", "--session", "s1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(phonelib.is_enabled("s1"))
+
+    def test_off_works_unconfigured(self):
+        phonelib.set_enabled("s1", True)
+        p = self.run_ctl("off", "--session", "s1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(phonelib.is_enabled("s1"))
+
+    def test_on_without_any_session_sets_global_with_note(self):
+        self.seed_config()
+        p = self.run_ctl("on")  # no --session, no CLAUDE_SESSION_ID
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(phonelib.is_enabled(None))
+        self.assertIn("(no session id", p.stdout)
+
+
+class StatusTest(CtlTestCase):
+    def test_status_unconfigured(self):
+        p = self.run_ctl("status")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("configured: no", p.stdout)
+        self.assertIn(self._tmp.name, p.stdout)       # data dir
+        self.assertIn("config.json", p.stdout)        # config path
+
+    def test_status_configured_enabled_paused(self):
+        self.seed_config()
+        phonelib.set_enabled("s7", True)
+        phonelib.set_paused(True)
+        p = self.run_ctl("status", "--session", "s7")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("configured: yes", p.stdout)
+        self.assertIn("s7", p.stdout)
+        self.assertIn("paused: yes", p.stdout)
+
+    def test_status_shows_last_three_error_log_lines(self):
+        for i in range(1, 5):
+            phonelib.log_error(f"errline{i}")
+        p = self.run_ctl("status")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for i in (2, 3, 4):
+            self.assertIn(f"errline{i}", p.stdout)
+        self.assertNotIn("errline1", p.stdout)
+
+    def test_status_exit_zero_even_paused_unconfigured(self):
+        phonelib.set_paused(True)
+        p = self.run_ctl("status")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+
+class SetupTest(CtlTestCase):
+    def test_setup_token_with_existing_pairing(self):
+        self.seed_config()  # already paired with chat 42
+        p = self.run_ctl("setup", "--token", "NEWTOK")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("Token saved.", p.stdout)
+        self.assertIn("42", p.stdout)  # reports current pairing
+        cfg_file = Path(self._tmp.name) / "config.json"
+        cfg = json.loads(cfg_file.read_text())
+        self.assertEqual(cfg["bot_token"], "NEWTOK")
+        self.assertEqual(cfg["chat_id"], 42)
+        self.assertEqual(stat.S_IMODE(cfg_file.stat().st_mode), 0o600)
+
+    def test_setup_token_on_readonly_data_dir_exits_2(self):
+        target = self.readonly_data_dir()
+        p = self.run_ctl("setup", "--token", "T",
+                         env_extra={"CLAUDE_PLUGIN_DATA": target})
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("could not save", p.stdout)
+
+    def test_setup_without_token_and_no_stored_token_exits_1(self):
+        p = self.run_ctl("setup")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("BotFather", p.stdout)
+
+
+class TestSubcommandTest(CtlTestCase):
+    def test_test_unconfigured_exits_1(self):
+        p = self.run_ctl("test")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+
+    def test_test_configured_fake_records_notify(self):
+        self.seed_config()
+        p = self.run_ctl("test", fake=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("sent", p.stdout.lower())
+        f = Path(self._tmp.name) / "fake_notifies.jsonl"
+        lines = [json.loads(l) for l in f.read_text().splitlines() if l]
+        self.assertTrue(any("\U0001F4F3" in e["text"] for e in lines))
+
+
+class PauseResumeTest(CtlTestCase):
+    def test_pause_and_resume_toggle_marker(self):
+        p = self.run_ctl("pause")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(phonelib.is_paused())
+        p = self.run_ctl("resume")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse(phonelib.is_paused())
+
+
+class CaptureFirstChatTest(PhonelibTestCase):
+    def _update(self, uid=7, chat=99, name="Sam", text="hi"):
+        return {"update_id": uid,
+                "message": {"chat": {"id": chat},
+                            "from": {"first_name": name},
+                            "date": time.time(), "text": text}}
+
+    def test_message_arrives_returns_chat_and_name(self):
+        fake = FakeUrlopen()
+        fake.script["getUpdates"] = [[self._update()]]
+        tg = phonelib.Telegram("TOK", urlopen=fake)
+        r = phonelib.capture_first_chat(tg, timeout=5)
+        self.assertEqual(r, (99, "Sam"))
+        # offset persisted + token fingerprint maintained, exactly like
+        # wait_for_reply, so the consumed update is never redelivered
+        self.assertEqual((phonelib.data_dir() / "offset").read_text(), "7")
+        self.assertTrue((phonelib.data_dir() / "offset.token").exists())
+
+    def test_missing_first_name_becomes_empty_string(self):
+        fake = FakeUrlopen()
+        fake.script["getUpdates"] = [[{"update_id": 3,
+                                       "message": {"chat": {"id": 5},
+                                                   "from": {}, "text": "x"}}]]
+        tg = phonelib.Telegram("TOK", urlopen=fake)
+        self.assertEqual(phonelib.capture_first_chat(tg, timeout=5), (5, ""))
+
+    def test_non_message_updates_are_consumed_and_skipped(self):
+        fake = FakeUrlopen()
+        fake.script["getUpdates"] = [
+            [{"update_id": 4, "edited_message": {"chat": {"id": 1}}}],
+            [self._update(uid=5, chat=8, name="Bo")]]
+        tg = phonelib.Telegram("TOK", urlopen=fake)
+        self.assertEqual(phonelib.capture_first_chat(tg, timeout=5), (8, "Bo"))
+        self.assertEqual((phonelib.data_dir() / "offset").read_text(), "5")
+
+    def test_timeout_returns_none(self):
+        fake = FakeUrlopen()  # every poll returns []
+        tg = phonelib.Telegram("TOK", urlopen=fake)
+        self.assertIsNone(phonelib.capture_first_chat(tg, timeout=0.5))
+
+    def test_telegram_error_returns_none_and_logs(self):
+        fake = FakeUrlopen()
+        fake.script["getUpdates"] = [urllib.error.URLError("boom")]
+        tg = phonelib.Telegram("TOK", urlopen=fake)
+        self.assertIsNone(phonelib.capture_first_chat(tg, timeout=5))
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertIn("capture_first_chat", log)
+
+    def test_retries_while_poll_lock_held_then_succeeds(self):
+        # another poller owns poll.lock: capture must not steal the
+        # getUpdates slot, but must retry and win once the lock is free
+        lock_path = phonelib.data_dir() / "poll.lock"
+        lf = open(lock_path, "a")
+        fcntl.flock(lf, fcntl.LOCK_EX)
+
+        def release():
+            fcntl.flock(lf, fcntl.LOCK_UN)
+            lf.close()
+        t = threading.Timer(0.8, release)
+        t.start()
+        self.addCleanup(t.cancel)
+        fake = FakeUrlopen()
+        fake.script["getUpdates"] = [[self._update()]]
+        tg = phonelib.Telegram("TOK", urlopen=fake)
+        start = time.monotonic()
+        r = phonelib.capture_first_chat(tg, timeout=10)
+        self.assertEqual(r, (99, "Sam"))
+        self.assertGreaterEqual(time.monotonic() - start, 0.7)
+
+
+class SaveConfigReturnTest(PhonelibTestCase):
+    def test_save_config_returns_true_on_success(self):
+        self.assertIs(phonelib.save_config({"bot_token": "T"}), True)
+
+    def test_save_config_returns_false_on_unwritable_dir(self):
+        ro = Path(self._tmp.name) / "ro"
+        ro.mkdir()
+        ro.chmod(0o500)
+        self.addCleanup(ro.chmod, 0o700)
+        os.environ["CLAUDE_PLUGIN_DATA"] = str(ro / "data")
+        self.assertIs(phonelib.save_config({"bot_token": "T"}), False)
+
+
+class DataDirDiagnosticTest(PhonelibTestCase):
+    def _tg(self):
+        fake = FakeUrlopen()
+        fake.script["sendMessage"] = [{"message_id": 1}, {"message_id": 2}]
+        return phonelib.Telegram("TOK", urlopen=fake)
+
+    def test_real_notify_logs_data_dir_once_per_process(self):
+        cfg = {"bot_token": "TOK", "chat_id": 42}
+        tg = self._tg()
+        phonelib.notify("hi", cfg=cfg, tg=tg)
+        phonelib.notify("again", cfg=cfg, tg=tg)
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertEqual(log.count("phone traffic active"), 1)
+        self.assertIn(str(phonelib.data_dir()), log)
+
+    def test_fake_notify_does_not_log_data_dir(self):
+        os.environ["CLAUDE_PHONE_FAKE"] = "1"
+        self.addCleanup(os.environ.pop, "CLAUDE_PHONE_FAKE", None)
+        phonelib.notify("hi")
+        log_file = phonelib.data_dir() / "error.log"
+        log = log_file.read_text() if log_file.exists() else ""
+        self.assertNotIn("phone traffic active", log)
+
+
+class PhoneMdTest(unittest.TestCase):
+    def test_phone_md_exists_with_frontmatter_and_wiring(self):
+        p = REPO / "commands" / "phone.md"
+        self.assertTrue(p.is_file())
+        text = p.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\n"))
+        self.assertIn("description:", text)
+        self.assertIn("argument-hint:", text)
+        self.assertIn("allowed-tools: Bash", text)
+        body = text.split("---", 2)[2]
+        self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/phone_ctl.py", body)
+        self.assertIn("$ARGUMENTS", body)
+        # parity guard: the command must pass the plugin env through so
+        # /phone resolves the SAME data dir the hooks use
+        self.assertIn("CLAUDE_PLUGIN_DATA", body)
+        self.assertIn("CLAUDE_SESSION_ID", body)
+
+
+if __name__ == "__main__":
+    unittest.main()
