@@ -735,12 +735,54 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
 
 _fake_warned = False  # one CLAUDE_PHONE_FAKE diagnostic per process
 
+def _fake_mode():
+    """True when the CLAUDE_PHONE_FAKE test seam is engaged.
+
+    Hook scripts run as SUBPROCESSES in tests, where monkeypatching cannot
+    reach; the seam lets ask()/notify() record traffic to jsonl files
+    instead of touching Telegram. Set to anything but a falsey "", "0",
+    "false", "no". Unset in real use, so production behavior is untouched;
+    the once-per-process log_error makes a leaked env var diagnosable.
+    """
+    fake = os.environ.get("CLAUDE_PHONE_FAKE") or ""
+    if fake.strip().lower() in ("", "0", "false", "no"):
+        return False
+    global _fake_warned
+    if not _fake_warned:
+        _fake_warned = True
+        log_error("CLAUDE_PHONE_FAKE active; phone traffic bypassed")
+    return True
+
 def project_tag(cwd=None):
     """Short [dirname] prefix identifying the project a message is about."""
     try:
         return f"[{Path(cwd or os.getcwd()).name}]"
     except Exception:  # e.g. TypeError from a non-path, OSError from a dead cwd
         return "[?]"
+
+def alert_gate(session_id, interval):
+    """Per-session rate limit for fire-and-forget alerts.
+
+    True (and the session's timestamp file under <data>/alerts/ is stamped)
+    when no alert was sent for this session within the last `interval`
+    seconds; False otherwise. Fail-quiet: on any OSError returns False —
+    a dropped alert is safer than a crashing (or spamming) alert channel.
+    """
+    try:
+        safe = ("".join(c for c in str(session_id) if c.isalnum() or c in "-_")
+                or "unknown")
+        f = _subdir("alerts") / f"last_{safe}"
+        if f.exists():
+            if time.time() - f.stat().st_mtime <= interval:
+                return False
+            os.utime(f)  # restamp: the gate closes again for `interval`
+            return True
+        # O_NOFOLLOW: the stamp must never be created through a planted
+        # symlink (mirrors set_paused)
+        os.close(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        return True
+    except OSError:
+        return False
 
 def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
     """Send a question to the phone and wait for the reply.
@@ -749,20 +791,11 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
     offered; the reply is the chosen option's label. Returns the reply text,
     or None on timeout or any failure. Never raises.
     """
-    # Test seam: hook scripts run as SUBPROCESSES in tests, where monkey-
-    # patching cannot reach. With CLAUDE_PHONE_FAKE set (to anything but a
-    # falsey "", "0", "false", "no"), record the question to
+    # Test seam (see _fake_mode): record the question to
     # data_dir()/fake_asks.jsonl (so tests can assert what was asked) and
     # return the scripted CLAUDE_PHONE_FAKE_REPLY without any network or
     # pending-registry work. "__timeout__" (the default) simulates no answer.
-    # Unset in real use, so production behavior is untouched; the log_error
-    # below makes a leaked env var diagnosable.
-    fake = os.environ.get("CLAUDE_PHONE_FAKE") or ""
-    if fake.strip().lower() not in ("", "0", "false", "no"):
-        global _fake_warned
-        if not _fake_warned:
-            _fake_warned = True
-            log_error("CLAUDE_PHONE_FAKE active; ask() bypassed")
+    if _fake_mode():
         try:
             with open(data_dir() / "fake_asks.jsonl", "a") as f:
                 f.write(json.dumps({"session": session_id, "text": text,
@@ -797,6 +830,15 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
 
 def notify(text, cfg=None, tg=None):
     """Fire-and-forget message to the phone. Never raises."""
+    # Test seam (see _fake_mode): record the message to
+    # data_dir()/fake_notifies.jsonl instead of any network work.
+    if _fake_mode():
+        try:
+            with open(data_dir() / "fake_notifies.jsonl", "a") as f:
+                f.write(json.dumps({"text": text}) + "\n")
+        except Exception:  # seam sits outside the try below; keep never-raises
+            pass
+        return
     try:
         cfg = load_config() if cfg is None else cfg
         tg = tg or Telegram(cfg["bot_token"])
