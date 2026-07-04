@@ -1,5 +1,5 @@
 """Shared library for the claude-phone plugin. Python stdlib only."""
-import json, os, time, urllib.error, urllib.parse, urllib.request
+import fcntl, json, os, time, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
 
 API_BASE = "https://api.telegram.org"
@@ -179,7 +179,7 @@ class Telegram:
                     ra = None
                 raise TelegramError(f"{method}: {self._description(out)}",
                                     code=e.code, retry_after=ra) from None
-            raise TelegramError(f"{method}: {type(e).__name__}: {e.reason}",
+            raise TelegramError(f"{method}: {type(e).__name__}: {self._redact(str(e.reason))}",
                                 code=e.code) from None
         except urllib.error.URLError as e:
             # Same token-safety rule: report only the class and its reason.
@@ -215,3 +215,243 @@ class Telegram:
         if callback_query_id is None:
             raise TelegramError("answerCallbackQuery: callback_query_id missing")
         return self.call("answerCallbackQuery", callback_query_id=callback_query_id)
+
+# --- pending-request registry, update routing, poll broker ------------------
+#
+# Telegram allows one getUpdates consumer per bot token, but several plugin
+# processes may wait for replies at once. Whoever grabs a non-blocking flock
+# on <data>/poll.lock becomes the poller and routes ALL updates into per-
+# request inbox files; everyone else just watches their own inbox file.
+
+def _pending_dir():
+    d = data_dir() / "pending"
+    try:
+        d.mkdir(exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+def _inbox_dir():
+    d = data_dir() / "inbox"
+    try:
+        d.mkdir(exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+def new_request(session_id, options=None, message_id=None):
+    """Register a pending request; returns its rid."""
+    rid = uuid.uuid4().hex[:10]
+    _atomic_write(_pending_dir() / f"{rid}.json", json.dumps(
+        {"id": rid, "session": session_id, "options": list(options or []),
+         "created": time.time(), "message_id": message_id}))
+    return rid
+
+def set_request_message_id(rid, message_id):
+    f = _pending_dir() / f"{rid}.json"
+    try:
+        entry = json.loads(f.read_text())
+    except (ValueError, OSError):
+        return
+    entry["message_id"] = message_id
+    try:
+        _atomic_write(f, json.dumps(entry))
+    except OSError:
+        log_error("set_request_message_id failed; not persisted")
+
+def _pending_all():
+    out = []
+    for f in _pending_dir().glob("*.json"):
+        try:
+            e = json.loads(f.read_text())
+        except (ValueError, OSError):
+            continue
+        if isinstance(e, dict) and e.get("id"):
+            out.append(e)
+    return out
+
+def _deliver(rid, text):
+    try:
+        _atomic_write(_inbox_dir() / f"{rid}.json", json.dumps({"text": text}))
+    except OSError:
+        log_error(f"deliver failed for {rid}")
+        return
+    try:
+        (_pending_dir() / f"{rid}.json").unlink()
+    except OSError:
+        pass
+
+def route_update(update, cfg, tg):
+    """Route one getUpdates entry. Only the configured chat_id is trusted;
+    anything else is ignored entirely. Offset advancement is the caller's
+    job, so ignored updates are still consumed."""
+    chat_id = cfg.get("chat_id")
+    cq = update.get("callback_query")
+    if cq is not None:
+        if chat_id is None or (cq.get("from") or {}).get("id") != chat_id:
+            return
+        data = cq.get("data") or ""
+        rid, sep, idx = data.partition(":")
+        # rid is one of our own uuid hexes; the isalnum() check keeps a
+        # malicious callback from steering the path out of pending/.
+        if sep and rid.isalnum() and (_pending_dir() / f"{rid}.json").exists():
+            try:
+                entry = json.loads((_pending_dir() / f"{rid}.json").read_text())
+            except (ValueError, OSError):
+                entry = {}
+            options = entry.get("options") or []
+            try:
+                i = int(idx)
+            except ValueError:
+                i = -1
+            _deliver(rid, options[i] if 0 <= i < len(options) else idx)
+        try:
+            tg.answer_callback(cq.get("id"))
+        except Exception as e:
+            log_error(f"answerCallbackQuery failed: {e}")
+        return
+    msg = update.get("message")
+    if not msg:
+        return
+    if chat_id is None or (msg.get("chat") or {}).get("id") != chat_id:
+        return
+    text = msg.get("text")
+    if not text:
+        return
+    cmd = text.strip().lower()
+    if cmd in ("/pause", "/resume"):
+        set_paused(cmd == "/pause")
+        try:
+            tg.send_message(chat_id, "Paused. Send /resume to turn notifications back on."
+                            if cmd == "/pause" else "Resumed.")
+        except Exception as e:
+            log_error(f"{cmd} confirmation failed: {e}")
+        return
+    pending = _pending_all()
+    if not pending:
+        return
+    target = None
+    reply_to = (msg.get("reply_to_message") or {}).get("message_id")
+    if reply_to is not None:
+        for p in pending:
+            if p.get("message_id") == reply_to:
+                target = p
+                break
+    if target is None:
+        target = max(pending, key=lambda p: p.get("created", 0))
+    options = target.get("options") or []
+    t = text.strip()
+    if t.isdigit() and options and 1 <= int(t) <= len(options):
+        _deliver(target["id"], options[int(t) - 1])
+    else:
+        _deliver(target["id"], text)
+
+def _read_offset():
+    try:
+        return int((data_dir() / "offset").read_text().strip())
+    except (ValueError, OSError):
+        return 0
+
+def prune_stale(cfg):
+    """Drop pending requests older than 2x reply_timeout and session flags
+    older than 7 days (never the global flag)."""
+    now = time.time()
+    horizon = 2 * cfg.get("reply_timeout", 540)
+    for f in _pending_dir().glob("*.json"):
+        try:
+            if now - json.loads(f.read_text()).get("created", now) > horizon:
+                f.unlink()
+        except (ValueError, TypeError, OSError):
+            pass
+    sess = data_dir() / "sessions"
+    if sess.is_dir():
+        for f in sess.glob("sess-*.json"):  # never matches _global.json
+            try:
+                if now - json.loads(f.read_text()).get("ts", now) > 7 * 86400:
+                    f.unlink()
+            except (ValueError, TypeError, OSError):
+                pass
+
+def wait_for_reply(rid, timeout, cfg=None, tg=None):
+    """Wait until someone (possibly us) routes a reply into our inbox.
+
+    Whoever holds poll.lock long-polls Telegram and routes every update;
+    the rest sleep and watch their own inbox file. Returns the reply text,
+    or None on timeout (the pending file is then cleaned up)."""
+    cfg = load_config() if cfg is None else cfg
+    if tg is None:
+        tg = Telegram(cfg.get("bot_token"))
+    prune_stale(cfg)
+    inbox = _inbox_dir() / f"{rid}.json"
+    lock_path = data_dir() / "poll.lock"
+    deadline = time.time() + timeout
+
+    def take_inbox():
+        try:
+            text = json.loads(inbox.read_text()).get("text")
+        except (ValueError, OSError):
+            text = None
+        try:
+            inbox.unlink()
+        except OSError:
+            pass
+        return text
+
+    while time.time() < deadline:
+        if inbox.exists():
+            return take_inbox()
+        locked = False
+        try:
+            lf = open(lock_path, "a")
+        except OSError:
+            time.sleep(1)
+            continue
+        try:
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except OSError:
+                pass
+            if locked:
+                offset = _read_offset()
+                remaining = deadline - time.time()
+                try:
+                    updates = tg.get_updates(
+                        offset + 1, timeout=min(25, max(1, int(remaining))))
+                except TelegramError as e:
+                    log_error(f"poll failed: {e}")
+                    if e.retry_after:
+                        time.sleep(max(0, min(e.retry_after, remaining, 35)))
+                    else:
+                        time.sleep(2)
+                    continue  # finally still releases the lock
+                for u in updates:
+                    try:
+                        route_update(u, cfg, tg)
+                    except Exception as e:
+                        log_error(f"route_update failed: {e}")
+                    uid = u.get("update_id") if isinstance(u, dict) else None
+                    if isinstance(uid, int):
+                        offset = max(offset, uid)
+                try:
+                    _atomic_write(data_dir() / "offset", str(offset))
+                except OSError:
+                    log_error("offset not persisted")
+        finally:
+            if locked:
+                try:
+                    fcntl.flock(lf, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            lf.close()
+        if not locked:
+            time.sleep(1)  # someone else is polling; just watch the inbox
+    try:
+        (_pending_dir() / f"{rid}.json").unlink()
+    except OSError:
+        pass
+    # the reply may have been routed in during our final sleep; don't drop
+    # it on the floor (and don't leak the inbox file)
+    if inbox.exists():
+        return take_inbox()
+    return None
