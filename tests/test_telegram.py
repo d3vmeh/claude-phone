@@ -127,3 +127,68 @@ class TestTelegram(PhonelibTestCase):
             self.tg.send_message(None, "x")
         self.assertIn("chat_id", str(cm.exception))
         self.assertEqual(self.fake.calls, [])
+
+    def _leaky_tg(self, method, code, body):
+        """Telegram with a distinctive token and one scripted HTTPError."""
+        import json
+        fake = FakeUrlopen()
+        fake.script[method] = [self._http_error(
+            method, code, "err", json.dumps(body).encode())]
+        return phonelib.Telegram("SECRETTOK9X", urlopen=fake)
+
+    def test_http_error_description_echoing_url_is_redacted(self):
+        tg = self._leaky_tg("sendMessage", 404,
+                            {"description": "Not found: /botSECRETTOK9X/sendMessage"})
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            tg.send_message(1, "x")
+        self.assertNotIn("SECRETTOK9X", str(cm.exception))
+        self.assertIn("Not found", str(cm.exception))
+
+    def test_http_error_json_without_description_not_embedded(self):
+        tg = self._leaky_tg("sendMessage", 404,
+                            {"error": "no route for /botSECRETTOK9X/sendMessage"})
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            tg.send_message(1, "x")
+        self.assertIn("unrecognized error body", str(cm.exception))
+        self.assertNotIn("SECRETTOK9X", str(cm.exception))
+        self.assertNotIn("{", str(cm.exception))
+
+    def test_ok_false_200_description_is_redacted(self):
+        import io, json
+        class EchoUrlopen(FakeUrlopen):
+            def __call__(self, req, timeout=None):
+                super().__call__(req, timeout=timeout)
+                return io.BytesIO(json.dumps(
+                    {"ok": False, "description": "bad /botSECRETTOK9X/sendMessage"}).encode())
+        tg = phonelib.Telegram("SECRETTOK9X", urlopen=EchoUrlopen())
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            tg.send_message(1, "x")
+        self.assertNotIn("SECRETTOK9X", str(cm.exception))
+        self.assertIn("bad", str(cm.exception))
+
+    def test_non_numeric_retry_after_coerced_to_none(self):
+        tg = self._leaky_tg("sendMessage", 429,
+                            {"ok": False, "description": "rate",
+                             "parameters": {"retry_after": "soon"}})
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            tg.send_message(1, "x")
+        self.assertIsNone(cm.exception.retry_after)
+        self.assertEqual(cm.exception.code, 429)
+
+    def test_parameters_not_a_dict_does_not_crash(self):
+        tg = self._leaky_tg("sendMessage", 429,
+                            {"ok": False, "description": "rate", "parameters": [1, 2]})
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            tg.send_message(1, "x")
+        self.assertIsNone(cm.exception.retry_after)
+
+    def test_json_non_dict_200_body_raises_telegram_error(self):
+        import io
+        class WeirdUrlopen(FakeUrlopen):
+            def __call__(self, req, timeout=None):
+                super().__call__(req, timeout=timeout)
+                return io.BytesIO(b'"weird"')
+        tg = phonelib.Telegram("TOK", urlopen=WeirdUrlopen())
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            tg.send_message(1, "x")
+        self.assertIn("invalid response body", str(cm.exception))

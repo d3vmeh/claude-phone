@@ -134,6 +134,17 @@ class Telegram:
         self.base = base
         self._urlopen = urlopen or urllib.request.urlopen
 
+    def _redact(self, s):
+        """Strip the token from text destined for a TelegramError message
+        (server error bodies may echo the request path, which contains it)."""
+        return s.replace(self.token, "***") if self.token else s
+
+    def _description(self, out):
+        """Safe, redacted description from an error-body dict. Never embeds
+        the raw dict."""
+        desc = out.get("description")
+        return self._redact(desc) if isinstance(desc, str) else "unrecognized error body"
+
     def call(self, method, _http_timeout=40, **params):
         payload = {}
         for k, v in params.items():
@@ -160,11 +171,14 @@ class Telegram:
             except (ValueError, UnicodeDecodeError):
                 out = None
             if isinstance(out, dict):
-                ra = (out.get("parameters") or {}).get("retry_after")
-                raise TelegramError(f"{method}: {out.get('description', out)}",
-                                    code=e.code,
-                                    retry_after=int(ra) if ra is not None else None
-                                    ) from None
+                p = out.get("parameters")
+                ra = p.get("retry_after") if isinstance(p, dict) else None
+                try:
+                    ra = int(ra) if ra is not None else None
+                except (TypeError, ValueError):
+                    ra = None
+                raise TelegramError(f"{method}: {self._description(out)}",
+                                    code=e.code, retry_after=ra) from None
             raise TelegramError(f"{method}: {type(e).__name__}: {e.reason}",
                                 code=e.code) from None
         except urllib.error.URLError as e:
@@ -177,8 +191,10 @@ class Telegram:
             out = json.loads(raw.decode())
         except (ValueError, UnicodeDecodeError):
             raise TelegramError(f"{method}: invalid response body") from None
+        if not isinstance(out, dict):
+            raise TelegramError(f"{method}: invalid response body")
         if not out.get("ok"):
-            raise TelegramError(f"{method}: {out.get('description', out)}")
+            raise TelegramError(f"{method}: {self._description(out)}")
         return out["result"]
 
     def send_message(self, chat_id, text, buttons=None):
