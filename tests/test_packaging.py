@@ -159,6 +159,35 @@ class EventShapeTest(unittest.TestCase):
             self.assertIsNot(hook.get("async"), True, event)
 
 
+class SkillTest(unittest.TestCase):
+    def setUp(self):
+        self.path = REPO / "skills" / "using-phone" / "SKILL.md"
+        self.assertTrue(self.path.is_file(), "skills/using-phone/SKILL.md missing")
+        self.text = self.path.read_text(encoding="utf-8")
+
+    def _frontmatter(self):
+        m = re.match(r"^---\n(.*?)\n---\n", self.text, re.DOTALL)
+        self.assertIsNotNone(m, "SKILL.md must start with --- frontmatter ---")
+        return m.group(1)
+
+    def test_frontmatter_has_expected_name(self):
+        front = self._frontmatter()
+        self.assertIn("name: using-phone", front)
+
+    def test_frontmatter_description_mentions_phone(self):
+        front = self._frontmatter()
+        desc_lines = [line for line in front.splitlines()
+                      if line.startswith("description:")]
+        self.assertEqual(len(desc_lines), 1)
+        desc = desc_lines[0].lower()
+        self.assertTrue("ask_on_phone" in desc or "phone" in desc,
+                         f"description does not mention phone: {desc_lines[0]!r}")
+
+    def test_body_mentions_phone_tools(self):
+        self.assertIn("mcp__phone__ask_on_phone", self.text)
+        self.assertIn("mcp__phone__phone_status", self.text)
+
+
 class McpServerConfigTest(unittest.TestCase):
     def test_mcp_server_config_shape(self):
         plugin = load(PLUGIN_JSON)
