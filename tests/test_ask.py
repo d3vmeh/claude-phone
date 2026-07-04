@@ -99,7 +99,7 @@ class TestAsk(AskTestCase):
                 e = json.loads(f.read_text())
                 e["created"] -= 5
                 f.write_text(json.dumps(e))
-            phonelib.new_request("decoy")
+            phonelib.new_request("decoy", message_id=99)
             return [upd_message(1, 100, "targeted", reply_to=42)]
 
         self.fake.script["sendMessage"] = [{"message_id": 42}]
@@ -107,6 +107,17 @@ class TestAsk(AskTestCase):
         out = phonelib.ask("s1", "pick me", timeout=5,
                            cfg=self.cfg, tg=self.tg)
         self.assertEqual(out, "targeted")
+
+    def test_timeout_zero_is_honored_not_upgraded_to_default(self):
+        # an explicit 0 means "immediate deadline", not cfg["reply_timeout"]
+        self.fake.script["sendMessage"] = [{"message_id": 9}]
+        cfg = dict(self.cfg)
+        cfg["reply_timeout"] = 3  # buggy fallback would wait ~3s
+        start = time.time()
+        out = phonelib.ask("s1", "quick?", timeout=0, cfg=cfg, tg=self.tg)
+        self.assertIsNone(out)
+        self.assertLess(time.time() - start, 1.5)
+        self.assertEqual(self.pending_files(), [])
 
 
 class TestNotify(AskTestCase):
@@ -142,6 +153,9 @@ class TestProjectTag(PhonelibTestCase):
         self.assertEqual(phonelib.project_tag(),
                          f"[{Path(os.getcwd()).name}]")
 
+    def test_non_string_input_returns_placeholder(self):
+        self.assertEqual(phonelib.project_tag(123), "[?]")  # must not raise
+
 
 class TestLastAssistantText(PhonelibTestCase):
     def transcript(self, lines):
@@ -176,6 +190,19 @@ class TestLastAssistantText(PhonelibTestCase):
         ])
         self.assertEqual(len(phonelib.last_assistant_text(p)), 800)
         self.assertEqual(phonelib.last_assistant_text(p, max_chars=10), "x" * 10)
+
+    def test_empty_text_block_does_not_clobber_previous(self):
+        # a later assistant entry whose only text block is "" (common while
+        # streaming into a tool_use) must not wipe the last real text
+        p = self.transcript([
+            json.dumps({"type": "assistant",
+                        "message": {"content": [{"type": "text", "text": "real"}]}}),
+            json.dumps({"type": "assistant",
+                        "message": {"content": [
+                            {"type": "text", "text": ""},
+                            {"type": "tool_use", "name": "Bash", "input": {}}]}}),
+        ])
+        self.assertEqual(phonelib.last_assistant_text(p), "real")
 
     def test_assistant_entry_without_text_blocks_keeps_previous(self):
         p = self.transcript([

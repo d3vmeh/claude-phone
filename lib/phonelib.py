@@ -269,6 +269,15 @@ def set_request_message_id(rid, message_id):
     except OSError:
         log_error("set_request_message_id failed; not persisted")
 
+def cancel_request(rid):
+    """Drop a request's pending entry and any reply already routed for it.
+    Fail-open; tolerates either file being absent."""
+    for d in (_pending_dir(), _inbox_dir()):
+        try:
+            (d / f"{rid}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+
 def _pending_all():
     out = []
     for f in _pending_dir().glob("*.json"):
@@ -353,9 +362,15 @@ def route_update(update, cfg, tg):
                 break
     if target is None:
         # Best-effort: free text with several requests pending is inherently
-        # ambiguous; we pick the newest. reply_to and inline buttons are the
-        # precise channels — prompts should prefer those.
-        target = max(pending, key=lambda p: p.get("created", 0))
+        # ambiguous; we pick the newest DELIVERED one (message_id set means
+        # its sendMessage completed). A pending still mid-send is invisible
+        # on the phone and must not swallow a reply meant for a visible
+        # question. reply_to and inline buttons are the precise channels —
+        # prompts should prefer those.
+        delivered = [p for p in pending if p.get("message_id") is not None]
+        if not delivered:
+            return
+        target = max(delivered, key=lambda p: p.get("created", 0))
     # A message older than the request it would answer is Telegram backlog
     # (fresh offset file, or a batch redelivered after a crash between
     # routing and offset persistence) — never let it answer a live prompt.
@@ -528,7 +543,7 @@ def project_tag(cwd=None):
     """Short [dirname] prefix identifying the project a message is about."""
     try:
         return f"[{Path(cwd or os.getcwd()).name}]"
-    except OSError:
+    except Exception:  # e.g. TypeError from a non-path, OSError from a dead cwd
         return "[?]"
 
 def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
@@ -541,7 +556,7 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
     try:
         cfg = load_config() if cfg is None else cfg
         tg = tg or Telegram(cfg["bot_token"])
-        timeout = timeout or cfg["reply_timeout"]
+        timeout = cfg["reply_timeout"] if timeout is None else timeout
         rid = new_request(session_id, options=options)
         buttons, body = None, text
         if options:
@@ -554,7 +569,7 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
             set_request_message_id(rid, msg.get("message_id"))
         except Exception as e:
             log_error(f"ask send: {e}")
-            (_pending_dir() / f"{rid}.json").unlink(missing_ok=True)
+            cancel_request(rid)
             return None
         return wait_for_reply(rid, timeout, cfg=cfg, tg=tg)
     except Exception as e:
@@ -578,6 +593,8 @@ def last_assistant_text(transcript_path, max_chars=800):
         result = ""
         with open(transcript_path) as f:
             for line in f:
+                if '"assistant"' not in line:  # cheap prefilter; multi-MB files
+                    continue
                 try:
                     entry = json.loads(line)
                 except ValueError:
@@ -590,9 +607,11 @@ def last_assistant_text(transcript_path, max_chars=800):
                 content = message.get("content")
                 if not isinstance(content, list):
                     continue
+                # empty text blocks (streamed alongside tool_use) must not
+                # clobber the last real text, hence the truthiness filter
                 texts = [b["text"] for b in content
                          if isinstance(b, dict) and b.get("type") == "text"
-                         and isinstance(b.get("text"), str)]
+                         and isinstance(b.get("text"), str) and b["text"]]
                 if texts:
                     result = "\n".join(texts)
         return result[:max_chars]

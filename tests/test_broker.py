@@ -58,21 +58,43 @@ class TestRouting(BrokerTestCase):
         self.assertFalse(self.pending_exists(rid))
 
     def test_free_text_routes_to_newest_pending(self):
-        rid_old = phonelib.new_request("s1")
-        rid_new = phonelib.new_request("s2")
+        rid_old = phonelib.new_request("s1", message_id=1)
+        rid_new = phonelib.new_request("s2", message_id=2)
         backdate(rid_old, 10)
         phonelib.route_update(upd_message(2, 100, "hello there"), self.cfg, self.tg)
         self.assertEqual(self.inbox_text(rid_new), "hello there")
         self.assertIsNone(self.inbox_text(rid_old))
         self.assertTrue(self.pending_exists(rid_old))
 
+    def test_free_text_ignores_undelivered_pending(self):
+        # a pending whose sendMessage has not completed (message_id unset)
+        # is invisible on the phone: fresh free text must route to the
+        # newest DELIVERED question instead
+        rid_a = phonelib.new_request("a", message_id=11)
+        backdate(rid_a, 10)
+        rid_b = phonelib.new_request("b")  # newer, but not yet delivered
+        phonelib.route_update(upd_message(1, 100, "answer A"), self.cfg, self.tg)
+        self.assertEqual(self.inbox_text(rid_a), "answer A")
+        self.assertIsNone(self.inbox_text(rid_b))
+        self.assertTrue(self.pending_exists(rid_b))
+        # once B's message hits the phone, it becomes the eligible target
+        phonelib.set_request_message_id(rid_b, 22)
+        phonelib.route_update(upd_message(2, 100, "answer B"), self.cfg, self.tg)
+        self.assertEqual(self.inbox_text(rid_b), "answer B")
+
+    def test_free_text_dropped_when_no_delivered_pending(self):
+        rid = phonelib.new_request("a")
+        phonelib.route_update(upd_message(1, 100, "hello"), self.cfg, self.tg)
+        self.assertIsNone(self.inbox_text(rid))
+        self.assertTrue(self.pending_exists(rid))
+
     def test_numeric_text_with_options_selects_label(self):
-        rid = phonelib.new_request("s1", options=["Yes", "No"])
+        rid = phonelib.new_request("s1", options=["Yes", "No"], message_id=1)
         phonelib.route_update(upd_message(3, 100, "2"), self.cfg, self.tg)
         self.assertEqual(self.inbox_text(rid), "No")
 
     def test_numeric_text_without_options_delivers_raw(self):
-        rid = phonelib.new_request("s1")
+        rid = phonelib.new_request("s1", message_id=1)
         phonelib.route_update(upd_message(3, 100, "2"), self.cfg, self.tg)
         self.assertEqual(self.inbox_text(rid), "2")
 
@@ -97,7 +119,7 @@ class TestRouting(BrokerTestCase):
         self.assertEqual(self.fake.calls, [])
 
     def test_fresh_message_delivered(self):
-        rid = phonelib.new_request("s1")
+        rid = phonelib.new_request("s1", message_id=1)
         phonelib.route_update(upd_message(1, 100, "yo"), self.cfg, self.tg)
         self.assertEqual(self.inbox_text(rid), "yo")
 
@@ -174,7 +196,7 @@ class TestWaitForReply(BrokerTestCase):
         self.assertIn("getUpdates", log)
 
     def test_429_respects_retry_after_then_recovers(self):
-        rid = phonelib.new_request("s1")
+        rid = phonelib.new_request("s1", message_id=1)
         self.fake.script["getUpdates"] = [
             phonelib.TelegramError("getUpdates: flood", code=429, retry_after=1),
             [upd_message(1, 100, "answer")]]
@@ -189,7 +211,7 @@ class TestWaitForReply(BrokerTestCase):
 
     def test_offset_only_moves_forward(self):
         (phonelib.data_dir() / "offset").write_text("5")
-        rid = phonelib.new_request("s1")
+        rid = phonelib.new_request("s1", message_id=1)
         self.fake.script["getUpdates"] = [[upd_message(3, 100, "hi")]]
         out = phonelib.wait_for_reply(rid, 10, cfg=self.cfg, tg=self.tg)
         self.assertEqual(out, "hi")
@@ -207,7 +229,7 @@ class TestWaitForReply(BrokerTestCase):
     def test_stale_backlog_message_dropped_but_offset_advances(self):
         # first-ever poll starts at offset 0; Telegram retains 24h of
         # backlog, which must never answer a live prompt
-        rid = phonelib.new_request("s1")
+        rid = phonelib.new_request("s1", message_id=1)
         self.fake.script["getUpdates"] = [
             [upd_message(4, 100, "hi", date=time.time() - 3600)]]
         out = phonelib.wait_for_reply(rid, 2, cfg=self.cfg, tg=self.tg)
@@ -216,7 +238,7 @@ class TestWaitForReply(BrokerTestCase):
         self.assertEqual((phonelib.data_dir() / "offset").read_text(), "4")
 
     def test_replayed_batch_not_delivered_to_new_pending(self):
-        rid1 = phonelib.new_request("s1")
+        rid1 = phonelib.new_request("s1", message_id=1)
         backdate(rid1, 20)
         batch = [upd_message(1, 100, "yes", date=time.time() - 10)]
         self.fake.script["getUpdates"] = [batch]
@@ -224,7 +246,7 @@ class TestWaitForReply(BrokerTestCase):
             phonelib.wait_for_reply(rid1, 10, cfg=self.cfg, tg=self.tg), "yes")
         # a crash between routing and offset persistence makes Telegram
         # redeliver the same batch; it must not answer a newer request
-        rid2 = phonelib.new_request("s2")
+        rid2 = phonelib.new_request("s2", message_id=2)
         fake2 = FakeUrlopen()
         fake2.script["getUpdates"] = [batch]
         tg2 = phonelib.Telegram("TOK", urlopen=fake2)
@@ -286,6 +308,19 @@ class TestWaitForReply(BrokerTestCase):
         self.assertEqual(errors, [])
         # B's reply arrived through A's routing; B itself never polled
         self.assertEqual([c for c in self.fake.calls if c[0] == "getUpdates"], [])
+
+class TestCancelRequest(BrokerTestCase):
+    def test_removes_pending_and_inbox(self):
+        rid = phonelib.new_request("s1")
+        inbox = phonelib.data_dir() / "inbox"
+        inbox.mkdir(exist_ok=True)
+        (inbox / f"{rid}.json").write_text(json.dumps({"text": "x"}))
+        phonelib.cancel_request(rid)
+        self.assertFalse(self.pending_exists(rid))
+        self.assertIsNone(self.inbox_text(rid))
+
+    def test_tolerates_absence(self):
+        phonelib.cancel_request("nonexistent")  # must not raise
 
 class TestPruneStale(BrokerTestCase):
     def test_prunes_old_pending_and_old_sessions(self):
