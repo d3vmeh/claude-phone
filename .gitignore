@@ -6,3 +6,6 @@ __pycache__/
 htmlcov/
 .vscode/
 .idea/
+
+# internal design docs — not published
+docs/
