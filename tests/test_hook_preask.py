@@ -89,6 +89,16 @@ class TestMcpGate(HookPreAskTestCase):
         self.assert_no_telegram()
 
 
+class TestBrokenPipe(HookPreAskTestCase):
+    def test_closed_stdout_still_exits_zero(self):
+        # meaningful once the deny prints (mcp/server.py present); already
+        # locks the exit-0 contract for the silent path today
+        self.enable()
+        rc, stderr = self.run_hook_closed_stdout()
+        self.assertEqual(rc, 0, stderr.decode())
+        self.assertNotIn(b"BrokenPipeError", stderr)
+
+
 class TestDeny(HookPreAskTestCase):
     @unittest.skipUnless(MCP_SERVER.exists(), "mcp/server.py lands in Task 11")
     def test_active_denies_with_redirect_reason(self):

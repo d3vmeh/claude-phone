@@ -128,10 +128,24 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+        # flush NOW so a dead pipe (Claude Code gone) EPIPEs inside this
+        # handler instead of at interpreter-shutdown flush (exit 120)
+        sys.stdout.flush()
     except Exception as e:  # ANY failure: stay silent, keep the native flow
         try:
             from lib import phonelib
             phonelib.log_error(f"permission_request hook: {e}")
+        except Exception:
+            pass
+    finally:
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        try:
+            # neutralize the shutdown flush entirely: point fd 1 at
+            # /dev/null so buffered bytes can never EPIPE after us
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         except Exception:
             pass
     sys.exit(0)

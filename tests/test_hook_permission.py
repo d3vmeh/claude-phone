@@ -131,6 +131,17 @@ class TestDecisions(HookPermissionTestCase):
         self.assertEqual(len(self.asks()), 1)
 
 
+class TestBrokenPipe(HookPermissionTestCase):
+    def test_closed_stdout_still_exits_zero(self):
+        # Claude Code (the pipe reader) can die while the hook waits for the
+        # phone; the decision print then EPIPEs. That must never surface as
+        # a non-zero exit (the shutdown flush used to turn it into 120).
+        self.enable()
+        rc, stderr = self.run_hook_closed_stdout(reply="Allow")
+        self.assertEqual(rc, 0, stderr.decode())
+        self.assertNotIn(b"BrokenPipeError", stderr)
+
+
 class TestMessageShape(HookPermissionTestCase):
     def test_long_command_truncated(self):
         self.enable()

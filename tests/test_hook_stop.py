@@ -150,6 +150,30 @@ class TestReplies(HookStopTestCase):
         self.assertIn("x" * 3980, reason)
 
 
+class TestOutputHygiene(HookStopTestCase):
+    def test_closed_stdout_still_exits_zero(self):
+        # Claude Code (the pipe reader) can die while the hook waits for the
+        # phone; the block print then EPIPEs. That must never surface as a
+        # non-zero exit (the shutdown flush used to turn it into 120).
+        self.enable()
+        rc, stderr = self.run_hook_closed_stdout(reply="z" * 5000)
+        self.assertEqual(rc, 0, stderr.decode())
+        self.assertNotIn(b"BrokenPipeError", stderr)
+
+    def test_control_characters_stripped_from_reason(self):
+        # a phone reply can carry ANSI escapes / terminal-control bytes that
+        # would be replayed into the terminal via the block reason; strip
+        # everything in Unicode category C* except \n and \t
+        self.enable()
+        p = self.run_hook(reply="\x1b[31mred alert\x07 now\nline2\tdone")
+        reason = self.block_reason(p)
+        self.assertNotIn("\x1b", reason)
+        self.assertNotIn("\x07", reason)
+        self.assertIn("[31mred alert now", reason)
+        self.assertIn("line2\tdone", reason)
+        self.assertIn("\n", reason)  # newlines preserved
+
+
 class TestMessageShape(HookStopTestCase):
     def test_question_carries_summary_hint_no_buttons(self):
         self.enable()

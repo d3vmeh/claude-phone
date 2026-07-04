@@ -22,7 +22,7 @@ class HookSubprocessTestCase(PhonelibTestCase):
     def default_stdin(self):
         raise NotImplementedError("subclasses provide their default payload")
 
-    def run_hook(self, stdin=None, reply=None, fake=True, extra_env=None):
+    def hook_env(self, reply=None, fake=True, extra_env=None):
         env = dict(os.environ)
         env.pop("CLAUDE_PLUGIN_OPTION_BOT_TOKEN", None)
         env["CLAUDE_PLUGIN_DATA"] = self._tmp.name
@@ -34,10 +34,32 @@ class HookSubprocessTestCase(PhonelibTestCase):
             env["CLAUDE_PHONE_FAKE_REPLY"] = reply
         if extra_env:
             env.update(extra_env)
+        return env
+
+    def run_hook(self, stdin=None, reply=None, fake=True, extra_env=None):
         return subprocess.run(
             [sys.executable, str(self.HOOK)],
             input=stdin if stdin is not None else self.default_stdin(),
-            capture_output=True, timeout=30, cwd=str(REPO), env=env)
+            capture_output=True, timeout=30, cwd=str(REPO),
+            env=self.hook_env(reply=reply, fake=fake, extra_env=extra_env))
+
+    def run_hook_closed_stdout(self, stdin=None, reply=None):
+        """Run the hook with the stdout pipe's read end closed before the
+        hook can write (Claude Code died mid-hook). A hook whose output hits
+        the dead pipe must STILL exit 0: block-buffered stdout otherwise
+        EPIPEs at interpreter-shutdown flush, exiting 120."""
+        p = subprocess.Popen(
+            [sys.executable, str(self.HOOK)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, cwd=str(REPO),
+            env=self.hook_env(reply=reply))
+        p.stdout.close()  # reader gone before the hook even starts
+        p.stdin.write(stdin if stdin is not None else self.default_stdin())
+        p.stdin.close()
+        stderr = p.stderr.read()
+        p.stderr.close()
+        rc = p.wait(timeout=30)
+        return rc, stderr
 
     def enable(self, sid="sess1", **cfg_extra):
         cfg = {"bot_token": "TOK", "chat_id": 42}
