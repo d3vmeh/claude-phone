@@ -763,15 +763,27 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None, cleanup=True):
         return take_inbox()
     return None
 
-def capture_first_chat(tg, timeout=60, cfg=None):
-    """Pairing primitive: wait for the FIRST message ANY chat sends the bot
-    and return (chat_id, first_name) — or None on timeout or TelegramError
+def capture_first_chat(tg, timeout=60, cfg=None, expected_text=None):
+    """Pairing primitive: wait for a message pairing this bot to a chat and
+    return (chat_id, first_name) — or None on timeout or TelegramError
     (logged). first_name is "" when Telegram omits it.
 
-    Accepting any chat is deliberate: this IS the pairing step, before a
-    trusted chat_id exists. The caller decides whether to persist the
-    pairing; config is never modified here (cfg is accepted for signature
-    symmetry with the other high-level entry points).
+    Listening to ANY chat is unavoidable — this IS the pairing step, before
+    a trusted chat_id exists — but "any chat" must not mean "anyone wins":
+    new bot usernames are searchable, and Telegram redelivers up to 24h of
+    backlog, so the first message could come from a bot-scanning stranger
+    who would then own the permission channel. Production callers therefore
+    pass expected_text (a fresh pairing code shown only in the user's
+    terminal): only a message whose text.strip().upper() equals it pairs.
+    Non-matching (or text-less) messages are consumed — the offset still
+    advances — and skipped, with a redacted log line naming the chat id but
+    NEVER the message text (it may be a stranger's private content). With
+    expected_text=None the first message wins; kept only for callers that
+    enforce a code themselves (Task 14's pair.py also passes one).
+
+    The caller decides whether to persist the pairing; config is never
+    modified here (cfg is accepted for signature symmetry with the other
+    high-level entry points).
 
     Discipline shared with the reply broker: getUpdates allows ONE consumer
     per token, so we poll only while holding the poll.lock flock —
@@ -780,6 +792,9 @@ def capture_first_chat(tg, timeout=60, cfg=None):
     and its token fingerprint are maintained with the same helpers
     wait_for_reply uses, so consumed updates are not redelivered to it.
     """
+    if expected_text is not None:
+        # normalize once; the same strip+upper is applied to message text
+        expected_text = str(expected_text).strip().upper()
     deadline = time.monotonic() + timeout
     lock_path = data_dir() / "poll.lock"
     while time.monotonic() < deadline:
@@ -819,9 +834,20 @@ def capture_first_chat(tg, timeout=60, cfg=None):
                     if found is None and isinstance(msg, dict):
                         chat_id = (msg.get("chat") or {}).get("id")
                         if chat_id is not None:
-                            frm = msg.get("from") or {}
-                            found = (chat_id,
-                                     str(frm.get("first_name") or ""))
+                            text = msg.get("text")
+                            if (expected_text is None
+                                    or (isinstance(text, str)
+                                        and text.strip().upper()
+                                        == expected_text)):
+                                frm = msg.get("from") or {}
+                                found = (chat_id,
+                                         str(frm.get("first_name") or ""))
+                            else:
+                                # deliberately redacted: never log the
+                                # message text — it may be a stranger's
+                                # private content
+                                log_error("pairing: ignored non-matching "
+                                          f"message from chat {chat_id}")
                 if updates:
                     try:
                         _atomic_write(data_dir() / "offset", str(offset),

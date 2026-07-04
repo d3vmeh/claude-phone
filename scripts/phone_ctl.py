@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Terminal control for the claude-phone plugin (backs the /phone command).
 
-Subcommands: on, off, status, setup, test, pause, resume. Output is relayed
-to the user by commands/phone.md, and the exit codes are part of that
-contract:
+Subcommands: on, off, status, setup, test, pause, resume, unpair. Output is
+relayed to the user by commands/phone.md, and the exit codes are part of
+that contract:
 
   0  success
   1  not configured / setup instructions printed
@@ -19,6 +19,7 @@ active) so a mismatch is visible instead of mysterious.
 """
 import argparse
 import os
+import secrets
 import socket
 import sys
 from pathlib import Path
@@ -34,7 +35,7 @@ claude-phone is not configured yet. To set it up:
   1. In Telegram, message @BotFather and send: /newbot
   2. Pick a name and username; copy the bot token BotFather gives you.
   3. Run: /phone setup --token <TOKEN>
-  4. Send your new bot any message on Telegram to pair it.
+  4. Send your new bot the pairing code that setup prints.
 """
 
 
@@ -128,11 +129,15 @@ def cmd_setup(args):
               "is ready; use /phone on to enable it for a session.")
         _data_dir_note()
         return 0
-    print("Now send any message to your bot on Telegram — waiting up to "
-          "60s...")
-    sys.stdout.flush()  # the user must see the prompt BEFORE the wait
+    # Pairing code: without it, the first message from ANYONE (24h backlog,
+    # or a stranger who found the searchable bot username) would own the
+    # permission channel. The code exists only in this terminal, so only
+    # its owner can pair; capture_first_chat consumes and ignores the rest.
+    code = secrets.token_hex(3).upper()
+    print(f"Send this code to your bot on Telegram within 60s: {code}")
+    sys.stdout.flush()  # the user must see the code BEFORE the wait
     tg = phonelib.Telegram(cfg["bot_token"])
-    r = phonelib.capture_first_chat(tg, 60, cfg)
+    r = phonelib.capture_first_chat(tg, 60, cfg, expected_text=code)
     if not r:
         print("No message received — run /phone setup again when ready.")
         return 3
@@ -143,6 +148,7 @@ def cmd_setup(args):
         _data_dir_note()
         return 2
     print(f"Paired with {first_name} (chat {chat_id}).")
+    print("If this name isn't you, run: /phone unpair")
     phonelib.notify(f"✅ claude-phone paired on {socket.gethostname()}",
                     cfg=cfg)
     _data_dir_note()
@@ -159,6 +165,25 @@ def cmd_test(args):
     # notify never raises and gives no delivery signal; be honest about it
     print("Test message sent (best effort — check your phone; if nothing "
           "arrives, /phone status shows the last error.log lines).")
+    _data_dir_note()
+    return 0
+
+
+def cmd_unpair(args):
+    """Escape hatch for a wrong pairing (and the path to re-pairing):
+    clears chat_id, keeps the bot token, so /phone setup can pair afresh."""
+    cfg = phonelib.load_config()
+    if cfg.get("chat_id") is None:
+        print("Not paired.")
+        _data_dir_note()
+        return 0
+    cfg["chat_id"] = None
+    if not phonelib.save_config(cfg):
+        print("ERROR: could not save (data dir not writable?)")
+        _data_dir_note()
+        return 2
+    print("Unpaired. The bot token is kept; run /phone setup to pair "
+          "again with a fresh code.")
     _data_dir_note()
     return 0
 
@@ -190,7 +215,8 @@ def main(argv=None):
             ("setup", cmd_setup, "store the bot token and pair a chat"),
             ("test", cmd_test, "send a test message to the phone"),
             ("pause", cmd_pause, "pause all phone traffic"),
-            ("resume", cmd_resume, "resume phone traffic")):
+            ("resume", cmd_resume, "resume phone traffic"),
+            ("unpair", cmd_unpair, "forget the paired chat (keeps token)")):
         p = sub.add_parser(name, help=help_)
         p.add_argument("--session", default=None,
                        help="session id (default: $CLAUDE_SESSION_ID)")
