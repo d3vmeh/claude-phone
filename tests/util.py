@@ -1,4 +1,4 @@
-import os, tempfile, unittest
+import io, json as _json, os, tempfile, unittest, urllib.parse
 
 class PhonelibTestCase(unittest.TestCase):
     def setUp(self):
@@ -6,3 +6,20 @@ class PhonelibTestCase(unittest.TestCase):
         os.environ["CLAUDE_PLUGIN_DATA"] = self._tmp.name
         os.environ.pop("CLAUDE_PLUGIN_OPTION_BOT_TOKEN", None)
         self.addCleanup(self._tmp.cleanup)
+
+class FakeUrlopen:
+    """Scripted stand-in for urllib.request.urlopen. Records calls;
+    pops responses per API method from self.script[method] (list)."""
+    def __init__(self):
+        self.calls = []          # list of (method, params-dict)
+        self.script = {}         # method -> list of result payloads (or Exception)
+    def __call__(self, req, timeout=None):
+        method = req.full_url.rsplit("/", 1)[-1]
+        params = dict(urllib.parse.parse_qsl(req.data.decode())) if req.data else {}
+        self.calls.append((method, params))
+        queue = self.script.get(method, [])
+        result = queue.pop(0) if queue else []
+        if isinstance(result, Exception):
+            raise result
+        body = _json.dumps({"ok": True, "result": result}).encode()
+        return io.BytesIO(body)

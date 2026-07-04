@@ -1,6 +1,8 @@
 """Shared library for the claude-phone plugin. Python stdlib only."""
-import json, os, time
+import json, os, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
+
+API_BASE = "https://api.telegram.org"
 
 _DEFAULTS = {"bot_token": None, "chat_id": None,
              "permission_timeout": 300, "reply_timeout": 540,
@@ -109,3 +111,54 @@ def configured(cfg=None):
 
 def active(session_id, cfg=None):
     return is_enabled(session_id) and not is_paused() and configured(cfg)
+
+class TelegramError(RuntimeError):
+    pass
+
+class Telegram:
+    """Minimal Telegram Bot API client with an injectable transport.
+
+    The urlopen callable is injected so tests never hit the real API.
+    """
+    def __init__(self, token, urlopen=None, base=API_BASE):
+        self.token = token
+        self.base = base
+        self._urlopen = urlopen or urllib.request.urlopen
+
+    def call(self, method, _http_timeout=40, **params):
+        payload = {}
+        for k, v in params.items():
+            if v is None:
+                continue
+            payload[k] = v if isinstance(v, str) else json.dumps(v)
+        req = urllib.request.Request(
+            f"{self.base}/bot{self.token}/{method}",
+            data=urllib.parse.urlencode(payload).encode())
+        try:
+            with self._urlopen(req, timeout=_http_timeout) as resp:
+                out = json.loads(resp.read().decode())
+        except urllib.error.URLError as e:
+            # Never embed the full error (it can contain the URL, hence the
+            # token) -- report only the error class and its reason/code.
+            detail = getattr(e, "reason", None)
+            if detail is None:
+                detail = getattr(e, "code", "?")
+            raise TelegramError(f"{method}: {type(e).__name__}: {detail}") from None
+        if not out.get("ok"):
+            raise TelegramError(f"{method}: {out.get('description', out)}")
+        return out["result"]
+
+    def send_message(self, chat_id, text, buttons=None):
+        kb = None
+        if buttons:
+            kb = {"inline_keyboard":
+                  [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
+        return self.call("sendMessage", chat_id=str(chat_id), text=text[:4000],
+                         reply_markup=kb)
+
+    def get_updates(self, offset, timeout=25):
+        return self.call("getUpdates", _http_timeout=timeout + 15,
+                         offset=str(offset), timeout=str(timeout))
+
+    def answer_callback(self, callback_query_id):
+        return self.call("answerCallbackQuery", callback_query_id=callback_query_id)
