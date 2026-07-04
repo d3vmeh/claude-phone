@@ -1,0 +1,186 @@
+import json, os, time
+from pathlib import Path
+from tests.util import PhonelibTestCase, FakeUrlopen
+from tests.test_broker import configure, upd_message, upd_callback
+from lib import phonelib
+
+
+class LazyFake(FakeUrlopen):
+    """FakeUrlopen whose scripted entries may be callables.
+
+    ask() creates its rid internally, so a test can't know the callback_data
+    up front. A callable script entry is resolved at request time with the
+    fake itself as argument, letting the test build the getUpdates payload
+    from the already-recorded sendMessage call.
+    """
+    def __call__(self, req, timeout=None):
+        method = req.full_url.rsplit("/", 1)[-1]
+        queue = self.script.get(method, [])
+        if queue and callable(queue[0]):
+            queue[0] = queue[0](self)
+        return super().__call__(req, timeout=timeout)
+
+
+class AskTestCase(PhonelibTestCase):
+    def setUp(self):
+        super().setUp()
+        self.cfg = configure()
+        self.fake = LazyFake()
+        self.tg = phonelib.Telegram("TOK", urlopen=self.fake)
+
+    def pending_files(self):
+        d = phonelib.data_dir() / "pending"
+        return list(d.glob("*.json")) if d.is_dir() else []
+
+    def sent(self, method="sendMessage"):
+        return [c for c in self.fake.calls if c[0] == method]
+
+
+class TestAsk(AskTestCase):
+    def test_options_flow_button_tap_returns_label(self):
+        def tap_first(fake):
+            send = next(c for c in fake.calls if c[0] == "sendMessage")
+            kb = json.loads(send[1]["reply_markup"])
+            data = kb["inline_keyboard"][0][0]["callback_data"]
+            return [upd_callback(1, 100, data)]
+
+        self.fake.script["sendMessage"] = [{"message_id": 42}]
+        self.fake.script["getUpdates"] = [tap_first]
+        out = phonelib.ask("s1", "Deploy to prod?", options=["Yes", "No"],
+                           timeout=10, cfg=self.cfg, tg=self.tg)
+        self.assertEqual(out, "Yes")
+        send = self.sent()[0]
+        self.assertIn("Deploy to prod?", send[1]["text"])
+        self.assertIn("1. Yes", send[1]["text"])
+        self.assertIn("2. No", send[1]["text"])
+        kb = json.loads(send[1]["reply_markup"])
+        first = kb["inline_keyboard"][0][0]
+        rid, sep, idx = first["callback_data"].partition(":")
+        self.assertEqual(sep, ":")
+        self.assertEqual(idx, "0")
+        self.assertTrue(rid.isalnum() and len(rid) == 10)
+        self.assertEqual(first["text"], "Yes")
+        second = kb["inline_keyboard"][0][1]
+        self.assertEqual(second["callback_data"], f"{rid}:1")
+
+    def test_free_text_flow(self):
+        self.fake.script["sendMessage"] = [{"message_id": 7}]
+        self.fake.script["getUpdates"] = [[upd_message(1, 100, "go ahead")]]
+        out = phonelib.ask("s1", "Anything else?", timeout=10,
+                           cfg=self.cfg, tg=self.tg)
+        self.assertEqual(out, "go ahead")
+        self.assertNotIn("reply_markup", self.sent()[0][1])
+
+    def test_send_failure_returns_none_and_cleans_pending(self):
+        self.fake.script["sendMessage"] = [
+            phonelib.TelegramError("sendMessage: boom")]
+        out = phonelib.ask("s1", "hello?", options=["A"], timeout=5,
+                           cfg=self.cfg, tg=self.tg)
+        self.assertIsNone(out)
+        self.assertEqual(self.pending_files(), [])
+        self.assertEqual(self.sent("getUpdates"), [])
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertIn("ask send", log)
+
+    def test_timeout_returns_none_and_cleans_pending(self):
+        self.fake.script["sendMessage"] = [{"message_id": 9}]
+        # getUpdates unscripted -> always []
+        out = phonelib.ask("s1", "still there?", timeout=2,
+                           cfg=self.cfg, tg=self.tg)
+        self.assertIsNone(out)
+        self.assertEqual(self.pending_files(), [])
+
+    def test_message_id_set_before_waiting_enables_reply_to_routing(self):
+        def reply_with_decoy(fake):
+            # backdate ask's pending, then register a NEWER decoy request:
+            # only reply_to routing via the stored message_id can now hit
+            # ask's request; the newest-pending fallback would pick the decoy
+            for f in (phonelib.data_dir() / "pending").glob("*.json"):
+                e = json.loads(f.read_text())
+                e["created"] -= 5
+                f.write_text(json.dumps(e))
+            phonelib.new_request("decoy")
+            return [upd_message(1, 100, "targeted", reply_to=42)]
+
+        self.fake.script["sendMessage"] = [{"message_id": 42}]
+        self.fake.script["getUpdates"] = [reply_with_decoy]
+        out = phonelib.ask("s1", "pick me", timeout=5,
+                           cfg=self.cfg, tg=self.tg)
+        self.assertEqual(out, "targeted")
+
+
+class TestNotify(AskTestCase):
+    def test_success_sends_message(self):
+        self.fake.script["sendMessage"] = [{"message_id": 3}]
+        phonelib.notify("build done", cfg=self.cfg, tg=self.tg)
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(self.sent()[0][1]["text"], "build done")
+
+    def test_failure_does_not_raise_and_logs(self):
+        self.fake.script["sendMessage"] = [
+            phonelib.TelegramError("sendMessage: down")]
+        phonelib.notify("build done", cfg=self.cfg, tg=self.tg)  # must not raise
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertIn("notify", log)
+
+
+class TestProjectTag(PhonelibTestCase):
+    def test_explicit_path(self):
+        self.assertEqual(phonelib.project_tag("/home/x/myproj"), "[myproj]")
+
+    def test_defaults_to_cwd_basename(self):
+        self.assertEqual(phonelib.project_tag(),
+                         f"[{Path(os.getcwd()).name}]")
+
+
+class TestLastAssistantText(PhonelibTestCase):
+    def transcript(self, lines):
+        p = Path(self._tmp.name) / "transcript.jsonl"
+        p.write_text("\n".join(lines) + "\n")
+        return p
+
+    def test_returns_last_assistant_text_blocks(self):
+        p = self.transcript([
+            json.dumps({"type": "user",
+                        "message": {"content": [{"type": "text", "text": "hi"}]}}),
+            json.dumps({"type": "assistant",
+                        "message": {"content": [{"type": "text", "text": "first"}]}}),
+            "this is not json {",
+            json.dumps([1, 2, 3]),
+            json.dumps({"type": "assistant", "message": "not a dict"}),
+            json.dumps({"type": "assistant",
+                        "message": {"content": [{"type": "text", "text": 5}]}}),
+            json.dumps({"type": "assistant", "message": {"content": "str"}}),
+            json.dumps({"type": "assistant",
+                        "message": {"content": [
+                            {"type": "text", "text": "final answer"},
+                            {"type": "tool_use", "name": "Bash", "input": {}}]}}),
+        ])
+        self.assertEqual(phonelib.last_assistant_text(p), "final answer")
+
+    def test_max_chars_truncation(self):
+        p = self.transcript([
+            json.dumps({"type": "assistant",
+                        "message": {"content": [{"type": "text",
+                                                 "text": "x" * 2000}]}}),
+        ])
+        self.assertEqual(len(phonelib.last_assistant_text(p)), 800)
+        self.assertEqual(phonelib.last_assistant_text(p, max_chars=10), "x" * 10)
+
+    def test_assistant_entry_without_text_blocks_keeps_previous(self):
+        p = self.transcript([
+            json.dumps({"type": "assistant",
+                        "message": {"content": [{"type": "text", "text": "keep me"}]}}),
+            json.dumps({"type": "assistant",
+                        "message": {"content": [{"type": "tool_use", "name": "Bash"}]}}),
+        ])
+        self.assertEqual(phonelib.last_assistant_text(p), "keep me")
+
+    def test_missing_file_returns_empty(self):
+        self.assertEqual(
+            phonelib.last_assistant_text(Path(self._tmp.name) / "nope.jsonl"), "")
+
+    def test_binary_garbage_returns_empty(self):
+        p = Path(self._tmp.name) / "garbage.jsonl"
+        p.write_bytes(b"\xff\xfe\x00\x01" * 50)
+        self.assertEqual(phonelib.last_assistant_text(p), "")

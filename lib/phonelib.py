@@ -514,3 +514,83 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
     if inbox.exists():
         return take_inbox()
     return None
+
+# --- high-level API used by hooks and the MCP server -------------------------
+#
+# Everything here is fail-open: hooks must never crash a Claude session over a
+# phone problem, so these wrap all failures into log_error + a soft return.
+
+def project_tag(cwd=None):
+    """Short [dirname] prefix identifying the project a message is about."""
+    try:
+        return f"[{Path(cwd or os.getcwd()).name}]"
+    except OSError:
+        return "[?]"
+
+def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
+    """Send a question to the phone and wait for the reply.
+
+    With options, numbered choices plus inline buttons (2 per row) are
+    offered; the reply is the chosen option's label. Returns the reply text,
+    or None on timeout or any failure. Never raises.
+    """
+    try:
+        cfg = load_config() if cfg is None else cfg
+        tg = tg or Telegram(cfg["bot_token"])
+        timeout = timeout or cfg["reply_timeout"]
+        rid = new_request(session_id, options=options)
+        buttons, body = None, text
+        if options:
+            body += "\n\n" + "\n".join(f"{i+1}. {o}" for i, o in enumerate(options))
+            body += "\n\nTap a button, or reply with a number or text."
+            flat = [(str(o)[:32], f"{rid}:{i}") for i, o in enumerate(options)]
+            buttons = [flat[i:i+2] for i in range(0, len(flat), 2)]
+        try:
+            msg = tg.send_message(cfg["chat_id"], body, buttons=buttons)
+            set_request_message_id(rid, msg.get("message_id"))
+        except Exception as e:
+            log_error(f"ask send: {e}")
+            (_pending_dir() / f"{rid}.json").unlink(missing_ok=True)
+            return None
+        return wait_for_reply(rid, timeout, cfg=cfg, tg=tg)
+    except Exception as e:
+        log_error(f"ask: {e}")
+        return None
+
+def notify(text, cfg=None, tg=None):
+    """Fire-and-forget message to the phone. Never raises."""
+    cfg = load_config() if cfg is None else cfg
+    try:
+        tg = tg or Telegram(cfg["bot_token"])
+        tg.send_message(cfg["chat_id"], text)
+    except Exception as e:
+        log_error(f"notify: {e}")
+
+def last_assistant_text(transcript_path, max_chars=800):
+    """Text blocks of the LAST assistant entry in a Claude Code transcript
+    (JSONL) that has any, truncated to max_chars. Returns "" on any problem;
+    never raises."""
+    try:
+        result = ""
+        with open(transcript_path) as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or entry.get("type") != "assistant":
+                    continue
+                message = entry.get("message")
+                if not isinstance(message, dict):
+                    continue
+                content = message.get("content")
+                if not isinstance(content, list):
+                    continue
+                texts = [b["text"] for b in content
+                         if isinstance(b, dict) and b.get("type") == "text"
+                         and isinstance(b.get("text"), str)]
+                if texts:
+                    result = "\n".join(texts)
+        return result[:max_chars]
+    except (OSError, UnicodeDecodeError):
+        return ""
