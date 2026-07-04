@@ -1,11 +1,17 @@
 import io, json as _json, os, tempfile, unittest, urllib.parse
 
+from lib import phonelib
+
 class PhonelibTestCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         os.environ["CLAUDE_PLUGIN_DATA"] = self._tmp.name
         os.environ.pop("CLAUDE_PLUGIN_OPTION_BOT_TOKEN", None)
         self.addCleanup(self._tmp.cleanup)
+        # once-per-process diagnostics must not leak between tests
+        for flag in ("_flock_warned", "_skew_warned", "_config_warned"):
+            if hasattr(phonelib, flag):
+                setattr(phonelib, flag, False)
 
 class FakeUrlopen:
     """Scripted stand-in for urllib.request.urlopen. Records calls;

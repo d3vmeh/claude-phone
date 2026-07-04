@@ -1,6 +1,11 @@
-import fcntl, json, os, threading, time
+import fcntl, hashlib, io, json, os, threading, time, urllib.error
 from tests.util import PhonelibTestCase, FakeUrlopen
 from lib import phonelib
+
+def seed_offset_token(token="TOK"):
+    """Bind the persisted offset to `token` so it is not reset on poll."""
+    (phonelib.data_dir() / "offset.token").write_text(
+        hashlib.sha256(token.encode()).hexdigest()[:12])
 
 def configure(chat_id=100):
     cfg = phonelib.load_config()
@@ -129,6 +134,55 @@ class TestRouting(BrokerTestCase):
                               self.cfg, self.tg)
         self.assertTrue(phonelib.is_paused())
 
+    def test_unknown_command_not_delivered_and_answered(self):
+        # "/resune" (typo of /resume) must never become the answer to a
+        # live prompt; the user gets a heads-up instead
+        rid = phonelib.new_request("s1", options=["Allow", "Deny"], message_id=1)
+        self.fake.script["sendMessage"] = [{"message_id": 2}]
+        phonelib.route_update(upd_message(1, 100, "/resune"), self.cfg, self.tg)
+        self.assertIsNone(self.inbox_text(rid))
+        self.assertTrue(self.pending_exists(rid))
+        sends = [c for c in self.fake.calls if c[0] == "sendMessage"]
+        self.assertEqual(len(sends), 1)
+        self.assertIn("Unknown command", sends[0][1]["text"])
+
+    def test_pause_with_trailing_args_still_pauses(self):
+        # the command token is split()[0]; trailing words are ignored
+        self.fake.script["sendMessage"] = [{"message_id": 1}]
+        phonelib.route_update(upd_message(8, 100, "/pause now"), self.cfg, self.tg)
+        self.assertTrue(phonelib.is_paused())
+
+    def test_stale_backdated_pause_ignored(self):
+        # a backlog /pause (e.g. redelivered after an offset reset) must not
+        # silence notifications long after it was sent
+        phonelib.route_update(
+            upd_message(8, 100, "/pause", date=time.time() - 86000),
+            self.cfg, self.tg)
+        self.assertFalse(phonelib.is_paused())
+        self.assertEqual(self.fake.calls, [])
+
+    def test_date_guard_drop_logged_once_per_process(self):
+        rid = phonelib.new_request("s1", options=["Allow", "Deny"], message_id=1)
+        for uid in (1, 2):  # two skewed drops, one diagnostic
+            phonelib.route_update(
+                upd_message(uid, 100, "Allow", date=time.time() - 6),
+                self.cfg, self.tg)
+        self.assertIsNone(self.inbox_text(rid))
+        self.assertTrue(self.pending_exists(rid))
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertEqual(log.count("reply dropped"), 1)
+        self.assertIn("clock skew", log)
+
+    def test_string_chat_id_from_config_routes_end_to_end(self):
+        # config.json written with chat_id "100" (string) must still match
+        # Telegram's integer chat ids
+        (phonelib.data_dir() / "config.json").write_text(json.dumps(
+            {"bot_token": "TOK", "chat_id": "100"}))
+        cfg = phonelib.load_config()
+        rid = phonelib.new_request("s1", message_id=1)
+        phonelib.route_update(upd_message(1, 100, "the answer"), cfg, self.tg)
+        self.assertEqual(self.inbox_text(rid), "the answer")
+
     def test_pause_and_resume_commands(self):
         self.fake.script["sendMessage"] = [{"message_id": 1}, {"message_id": 2}]
         phonelib.route_update(upd_message(8, 100, "/PAUSE"), self.cfg, self.tg)
@@ -211,6 +265,7 @@ class TestWaitForReply(BrokerTestCase):
 
     def test_offset_only_moves_forward(self):
         (phonelib.data_dir() / "offset").write_text("5")
+        seed_offset_token()
         rid = phonelib.new_request("s1", message_id=1)
         self.fake.script["getUpdates"] = [[upd_message(3, 100, "hi")]]
         out = phonelib.wait_for_reply(rid, 10, cfg=self.cfg, tg=self.tg)
@@ -253,6 +308,48 @@ class TestWaitForReply(BrokerTestCase):
         out = phonelib.wait_for_reply(rid2, 2, cfg=self.cfg, tg=tg2)
         self.assertIsNone(out)
         self.assertIsNone(self.inbox_text(rid2))
+
+    def test_offset_reset_when_token_fingerprint_differs(self):
+        # offsets are per-token: after a token change the stored offset would
+        # skip (or replay) the wrong bot's queue, so it resets to 0
+        (phonelib.data_dir() / "offset").write_text("500")
+        (phonelib.data_dir() / "offset.token").write_text("deadbeef0000")
+        rid = phonelib.new_request("s1", message_id=1)
+        self.fake.script["getUpdates"] = [[upd_message(1, 100, "hi")]]
+        out = phonelib.wait_for_reply(rid, 10, cfg=self.cfg, tg=self.tg)
+        self.assertEqual(out, "hi")
+        polls = [c for c in self.fake.calls if c[0] == "getUpdates"]
+        self.assertEqual(polls[0][1]["offset"], "1")
+        self.assertEqual((phonelib.data_dir() / "offset.token").read_text(),
+                         hashlib.sha256(b"TOK").hexdigest()[:12])
+
+    def test_offset_kept_when_token_fingerprint_matches(self):
+        (phonelib.data_dir() / "offset").write_text("500")
+        seed_offset_token()
+        rid = phonelib.new_request("s1", message_id=1)
+        self.fake.script["getUpdates"] = [[upd_message(501, 100, "hi")]]
+        out = phonelib.wait_for_reply(rid, 10, cfg=self.cfg, tg=self.tg)
+        self.assertEqual(out, "hi")
+        polls = [c for c in self.fake.calls if c[0] == "getUpdates"]
+        self.assertEqual(polls[0][1]["offset"], "501")
+
+    def test_fatal_401_gives_up_immediately(self):
+        # revoked/wrong token: grinding the deadline is pointless
+        rid = phonelib.new_request("s1")
+        body = json.dumps({"ok": False, "error_code": 401,
+                           "description": "Unauthorized"}).encode()
+        err = urllib.error.HTTPError(
+            "https://api.telegram.org/botTOK/getUpdates", 401,
+            "Unauthorized", None, io.BytesIO(body))
+        self.addCleanup(err.close)
+        self.fake.script["getUpdates"] = [err]
+        start = time.monotonic()
+        out = phonelib.wait_for_reply(rid, 30, cfg=self.cfg, tg=self.tg)
+        self.assertIsNone(out)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertFalse(self.pending_exists(rid))
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertIn("poll failed", log)
 
     def test_poisoned_non_dict_state_files_cleaned_without_crash(self):
         pending = phonelib.data_dir() / "pending"

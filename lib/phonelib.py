@@ -1,5 +1,5 @@
 """Shared library for the claude-phone plugin. Python stdlib only."""
-import errno, fcntl, json, os, time, urllib.error, urllib.parse, urllib.request, uuid
+import errno, fcntl, hashlib, json, os, time, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
 
 API_BASE = "https://api.telegram.org"
@@ -11,25 +11,36 @@ _DEFAULTS = {"bot_token": None, "chat_id": None,
 def data_dir():
     d = os.environ.get("CLAUDE_PLUGIN_DATA")
     p = Path(d) if d else Path.home() / ".claude" / "plugins" / "data" / "claude-phone"
-    if not p.exists():
-        try:
-            p.mkdir(parents=True, exist_ok=True)
-            os.chmod(p, 0o700)
-        except OSError:
-            pass
+    try:
+        p.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # unconditional (idempotent): also tightens a pre-existing loose dir
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
     return p
 
-def _atomic_write(path, text, mode=None):
+def _subdir(name):
+    d = data_dir() / name
+    try:
+        if not d.is_dir():
+            d.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(d, 0o700)  # mkdir's mode is umask-masked; enforce
+    except OSError:
+        pass
+    return d
+
+def _atomic_write(path, text, mode=0o600):
     """Write text to path atomically via a same-dir temp file + os.replace.
 
-    If mode is given, the temp file is created with those permissions so the
-    final file never exists with looser ones. Raises OSError to the caller on
-    failure; the temp file is cleaned up on ANY exception (including
-    KeyboardInterrupt) before it propagates.
+    The temp file is created with `mode` (default 0o600: everything we
+    persist is private state) so the final file never exists with looser
+    permissions. Raises OSError to the caller on failure; the temp file is
+    cleaned up on ANY exception (including KeyboardInterrupt) before it
+    propagates.
     """
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    perm = mode if mode is not None else 0o666
+    perm = mode
     try:
         fd = os.open(tmp, flags, perm)
     except FileExistsError:
@@ -54,12 +65,27 @@ def _atomic_write(path, text, mode=None):
 
 def log_error(msg):
     try:
-        with open(data_dir() / "error.log", "a") as f:
+        # single-line entries only: embedded newlines (possibly attacker-
+        # influenced text) must not forge extra log records
+        msg = " ".join(str(msg).splitlines())
+        # O_NOFOLLOW: never append through a planted symlink
+        fd = os.open(data_dir() / "error.log",
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+                     0o600)
+        with os.fdopen(fd, "w") as f:
+            try:
+                if os.fstat(fd).st_size > 1_000_000:
+                    os.ftruncate(fd, 0)  # crude 1 MB cap; no rotation
+            except OSError:
+                pass
             f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n")
     except OSError:
         pass
 
+_config_warned = False  # one bad-chat_id diagnostic per process
+
 def load_config():
+    global _config_warned
     cfg = dict(_DEFAULTS)
     f = data_dir() / "config.json"
     if f.exists():
@@ -74,6 +100,24 @@ def load_config():
     env_tok = os.environ.get("CLAUDE_PLUGIN_OPTION_BOT_TOKEN")
     if env_tok:
         cfg["bot_token"] = env_tok
+    # a hand-edited config may hold numbers as strings; coerce or fall back
+    # so downstream arithmetic never TypeErrors
+    for k in ("permission_timeout", "reply_timeout", "error_alert_interval"):
+        try:
+            cfg[k] = int(cfg[k])
+        except (TypeError, ValueError):
+            cfg[k] = _DEFAULTS[k]
+    cid = cfg.get("chat_id")
+    if cid is not None and not isinstance(cid, int):
+        # Telegram chat ids are integers (updates carry ints); a string id
+        # would silently never match, so coerce numeric strings
+        try:
+            cfg["chat_id"] = int(str(cid).strip())
+        except ValueError:
+            cfg["chat_id"] = None
+            if not _config_warned:
+                _config_warned = True
+                log_error(f"config chat_id {cid!r} is not an integer; ignored")
     return cfg
 
 def save_config(cfg):
@@ -83,11 +127,7 @@ def save_config(cfg):
         log_error("save_config failed; config not persisted")
 
 def _session_file(session_id):
-    d = data_dir() / "sessions"
-    try:
-        d.mkdir(exist_ok=True)
-    except OSError:
-        pass
+    d = _subdir("sessions")
     if session_id is None:
         return d / "_global.json"
     safe = "".join(c for c in str(session_id) if c.isalnum() or c in "-_") or "unknown"
@@ -105,7 +145,8 @@ def is_enabled(session_id):
 def set_enabled(session_id, on):
     try:
         _atomic_write(_session_file(session_id),
-                      json.dumps({"enabled": bool(on), "ts": time.time()}))
+                      json.dumps({"enabled": bool(on), "ts": time.time()}),
+                      0o600)
     except OSError:
         log_error("set_enabled failed; state not persisted")
 
@@ -116,9 +157,12 @@ def set_paused(on):
     p = data_dir() / "paused"
     try:
         if on:
-            p.write_text("1")
-        elif p.exists():
-            p.unlink()
+            # O_NOFOLLOW: the marker must never be created through a
+            # planted symlink
+            os.close(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                             0o600))
+        else:
+            p.unlink(missing_ok=True)
     except OSError:
         log_error("set_paused failed; state not persisted")
 
@@ -203,7 +247,9 @@ class Telegram:
             detail = getattr(e, "reason", None)
             if detail is None:
                 detail = getattr(e, "code", "?")
-            raise TelegramError(f"{method}: {type(e).__name__}: {detail}") from None
+            # reason can echo the full request URL (hence the token)
+            raise TelegramError(
+                f"{method}: {type(e).__name__}: {self._redact(str(detail))}") from None
         try:
             out = json.loads(raw.decode())
         except (ValueError, UnicodeDecodeError):
@@ -241,29 +287,20 @@ class Telegram:
 # request inbox files; everyone else just watches their own inbox file.
 
 _flock_warned = False  # one unexpected-flock-errno diagnostic per process
+_skew_warned = False   # one date-guard-drop diagnostic per process
 
 def _pending_dir():
-    d = data_dir() / "pending"
-    try:
-        d.mkdir(exist_ok=True)
-    except OSError:
-        pass
-    return d
+    return _subdir("pending")
 
 def _inbox_dir():
-    d = data_dir() / "inbox"
-    try:
-        d.mkdir(exist_ok=True)
-    except OSError:
-        pass
-    return d
+    return _subdir("inbox")
 
 def new_request(session_id, options=None, message_id=None):
     """Register a pending request; returns its rid."""
     rid = uuid.uuid4().hex[:10]
     _atomic_write(_pending_dir() / f"{rid}.json", json.dumps(
         {"id": rid, "session": session_id, "options": list(options or []),
-         "created": time.time(), "message_id": message_id}))
+         "created": time.time(), "message_id": message_id}), 0o600)
     return rid
 
 def set_request_message_id(rid, message_id):
@@ -278,7 +315,7 @@ def set_request_message_id(rid, message_id):
     if not f.exists():
         return
     try:
-        _atomic_write(f, json.dumps(entry))
+        _atomic_write(f, json.dumps(entry), 0o600)
     except OSError:
         log_error("set_request_message_id failed; not persisted")
         return
@@ -313,7 +350,8 @@ def _pending_all():
 
 def _deliver(rid, text):
     try:
-        _atomic_write(_inbox_dir() / f"{rid}.json", json.dumps({"text": text}))
+        _atomic_write(_inbox_dir() / f"{rid}.json", json.dumps({"text": text}),
+                      0o600)
     except OSError:
         log_error(f"deliver failed for {rid}")
         return
@@ -363,14 +401,27 @@ def route_update(update, cfg, tg):
         return
     cmd = text.strip().lower()
     if cmd.startswith("/"):
-        cmd = cmd.split("@", 1)[0]  # "/pause@mybot" -> "/pause"
-    if cmd in ("/pause", "/resume"):
-        set_paused(cmd == "/pause")
-        try:
-            tg.send_message(chat_id, "Paused. Send /resume to turn notifications back on."
-                            if cmd == "/pause" else "Resumed.")
-        except Exception as e:
-            log_error(f"{cmd} confirmation failed: {e}")
+        # Telegram redelivers up to 24h of backlog after an offset reset;
+        # a stale command (and its confirmation) must not fire long after
+        # it was sent — e.g. an ancient /pause silencing notifications now.
+        date = msg.get("date")
+        if isinstance(date, (int, float)) and time.time() - date > 600:
+            return
+        cmd = cmd.split()[0].split("@", 1)[0]  # "/pause@mybot now" -> "/pause"
+        if cmd in ("/pause", "/resume"):
+            set_paused(cmd == "/pause")
+            try:
+                tg.send_message(chat_id, "Paused. Send /resume to turn notifications back on."
+                                if cmd == "/pause" else "Resumed.")
+            except Exception as e:
+                log_error(f"{cmd} confirmation failed: {e}")
+        else:
+            # unknown/typo'd command ("/resune"): never let it become the
+            # answer to a live prompt
+            try:
+                tg.send_message(chat_id, "Unknown command.")
+            except Exception as e:
+                log_error(f"unknown-command reply failed: {e}")
         return
     pending = _pending_all()
     if not pending:
@@ -396,8 +447,16 @@ def route_update(update, cfg, tg):
     # A message older than the request it would answer is Telegram backlog
     # (fresh offset file, or a batch redelivered after a crash between
     # routing and offset persistence) — never let it answer a live prompt.
+    # A clock skewed ahead of Telegram's makes EVERY fast reply look stale,
+    # so leave one diagnostic per process instead of dropping silently.
     date = msg.get("date")
     if isinstance(date, (int, float)) and date < target.get("created", 0) - 5:
+        global _skew_warned
+        if not _skew_warned:
+            _skew_warned = True
+            log_error("reply dropped: message older than prompt (clock skew "
+                      "or backlog); check the system clock if replies keep "
+                      "timing out")
         return
     options = target.get("options") or []
     t = text.strip()
@@ -505,6 +564,11 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
             continue
         try:
             try:
+                # NOTE: never os.fork() (or fork-based multiprocessing) while
+                # wait_for_reply is live: a forked child inherits this fd and
+                # keeps the flock even after the parent exits, wedging every
+                # other waiter until the child dies. Plain exec (subprocess)
+                # is safe: Python opens fds with O_CLOEXEC.
                 fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = True
             except OSError as e:
@@ -521,12 +585,33 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
                 if inbox.exists():
                     continue  # finally releases; loop top returns it
                 offset = _read_offset()
+                # The offset is only meaningful for the token that produced
+                # it: after a token change it would skip (or replay) the new
+                # bot's queue. Bind it to a token fingerprint and reset when
+                # the fingerprint no longer matches.
+                fp = hashlib.sha256((tg.token or "").encode()).hexdigest()[:12]
+                fp_file = data_dir() / "offset.token"
+                try:
+                    stored = fp_file.read_text().strip()
+                except OSError:
+                    stored = None
+                if stored != fp:
+                    offset = 0
+                    try:
+                        _atomic_write(fp_file, fp, 0o600)
+                    except OSError:
+                        log_error("offset.token not persisted")
                 remaining = deadline - time.monotonic()
                 try:
                     updates = tg.get_updates(
                         offset + 1, timeout=min(25, max(1, int(remaining))))
                 except TelegramError as e:
                     log_error(f"poll failed: {e}")
+                    if e.code in (401, 404):
+                        # revoked or malformed token: every retry will fail
+                        # identically, so give up instead of grinding the
+                        # deadline (break lands on the normal cleanup path)
+                        break
                     if e.retry_after:
                         time.sleep(max(0, min(e.retry_after, remaining, 35)))
                     else:
@@ -543,7 +628,7 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
                     if isinstance(uid, int):
                         offset = max(offset, uid)
                 try:
-                    _atomic_write(data_dir() / "offset", str(offset))
+                    _atomic_write(data_dir() / "offset", str(offset), 0o600)
                 except OSError:
                     # Routing an unacked batch would let Telegram replay it
                     # into pendings that already consumed it (double

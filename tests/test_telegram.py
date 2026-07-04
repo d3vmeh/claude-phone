@@ -166,6 +166,20 @@ class TestTelegram(PhonelibTestCase):
         self.assertNotIn("SECRETTOK9X", str(cm.exception))
         self.assertIn("bad", str(cm.exception))
 
+    def test_urlerror_reason_echoing_url_is_redacted(self):
+        import urllib.error
+
+        class LeakyReasonUrlopen(FakeUrlopen):
+            def __call__(self, req, timeout=None):
+                raise urllib.error.URLError(
+                    f"cannot connect to {req.full_url}")
+
+        tg = phonelib.Telegram("SECRETTOK9X", urlopen=LeakyReasonUrlopen())
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            tg.get_updates(offset=1)
+        self.assertNotIn("SECRETTOK9X", str(cm.exception))
+        self.assertIn("getUpdates", str(cm.exception))
+
     def test_non_numeric_retry_after_coerced_to_none(self):
         tg = self._leaky_tg("sendMessage", 429,
                             {"ok": False, "description": "rate",
