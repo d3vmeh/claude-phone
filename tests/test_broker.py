@@ -207,6 +207,23 @@ class TestRouting(BrokerTestCase):
         sends = [c for c in self.fake.calls if c[0] == "sendMessage"]
         self.assertEqual(len(sends), 2)
 
+    def test_side_effect_sends_use_short_http_timeout(self):
+        # confirmations/acks fired from inside route_update run in the poll
+        # loop, possibly near the hook's SIGKILL deadline; a 40s HTTP hang
+        # there would blow the wait budget, so these use 10s
+        self.fake.script["sendMessage"] = [{"message_id": 1}, {"message_id": 2}]
+        self.fake.script["answerCallbackQuery"] = [True]
+        phonelib.route_update(upd_message(1, 100, "/pause"), self.cfg, self.tg)
+        phonelib.route_update(upd_message(2, 100, "/bogus"), self.cfg, self.tg)
+        rid = phonelib.new_request("s1", options=["A"], message_id=5)
+        phonelib.route_update(upd_callback(3, 100, f"{rid}:0"),
+                              self.cfg, self.tg)
+        self.assertEqual(
+            [c[0] for c in self.fake.calls],
+            ["sendMessage", "sendMessage", "answerCallbackQuery"])
+        self.assertEqual(self.fake.timeouts, [10, 10, 10])
+
+
 class TestWaitForReply(BrokerTestCase):
     def test_end_to_end_numeric_reply(self):
         rid = phonelib.new_request("s1", options=["Yes", "No"], message_id=1)
@@ -220,6 +237,25 @@ class TestWaitForReply(BrokerTestCase):
         out = phonelib.wait_for_reply(rid, 2, cfg=self.cfg, tg=self.tg)
         self.assertIsNone(out)
         self.assertFalse(self.pending_exists(rid))
+
+    def test_prune_cost_eats_wait_budget_not_extends_it(self):
+        # the deadline must be computed BEFORE prune_stale runs: a slow
+        # prune (huge pending dir, cold NFS) then consumes wait budget
+        # instead of pushing the whole wait past the hook's SIGKILL margin
+        seed_offset_token()
+        rid = phonelib.new_request("s1")
+        orig = phonelib.prune_stale
+        def slow_prune(cfg):
+            time.sleep(1.0)
+            orig(cfg)
+        phonelib.prune_stale = slow_prune
+        self.addCleanup(setattr, phonelib, "prune_stale", orig)
+        start = time.monotonic()
+        out = phonelib.wait_for_reply(rid, 0.5, cfg=self.cfg, tg=self.tg)
+        elapsed = time.monotonic() - start
+        self.assertIsNone(out)
+        # old order (prune, then deadline) would take >= 1.5s
+        self.assertLess(elapsed, 1.4)
 
     def test_lock_contention_non_holder_does_not_poll(self):
         rid = phonelib.new_request("s1")

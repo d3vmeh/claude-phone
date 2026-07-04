@@ -229,7 +229,16 @@ class TestLastAssistantText(PhonelibTestCase):
         ])
         self.assertEqual(phonelib.last_assistant_text(p), "keep me")
 
-    def test_missing_file_returns_empty(self):
+    def test_non_path_inputs_return_empty_without_touching_fds(self):
+        # open(True) means open(fd 1): iterating fails, but the context
+        # manager CLOSES stdout on exit — the guard must reject non-path
+        # inputs before any open happens
+        import sys
+        for bad in (True, 1, None, 0, ["x"], {"p": 1}):
+            with self.subTest(bad=bad):
+                self.assertEqual(phonelib.last_assistant_text(bad), "")
+        os.fstat(sys.stdout.fileno())  # stdout fd still alive
+        sys.stdout.flush()             # and still usable
         self.assertEqual(
             phonelib.last_assistant_text(Path(self._tmp.name) / "nope.jsonl"), "")
 

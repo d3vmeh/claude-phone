@@ -271,24 +271,28 @@ class Telegram:
             raise TelegramError(f"{method}: {self._description(out)}")
         return out["result"]
 
-    def send_message(self, chat_id, text, buttons=None):
+    def send_message(self, chat_id, text, buttons=None, _http_timeout=40):
         if chat_id is None:
             raise TelegramError("sendMessage: chat_id not configured")
         kb = None
         if buttons:
             kb = {"inline_keyboard":
                   [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]}
-        return self.call("sendMessage", chat_id=str(chat_id), text=text[:4000],
+        # belt-and-braces: outbound text can echo our own token (failure
+        # snippets/summaries may quote a request path); never send it
+        return self.call("sendMessage", _http_timeout=_http_timeout,
+                         chat_id=str(chat_id), text=self._redact(text)[:4000],
                          reply_markup=kb)
 
     def get_updates(self, offset, timeout=25):
         return self.call("getUpdates", _http_timeout=timeout + 15,
                          offset=str(offset), timeout=str(timeout))
 
-    def answer_callback(self, callback_query_id):
+    def answer_callback(self, callback_query_id, _http_timeout=40):
         if callback_query_id is None:
             raise TelegramError("answerCallbackQuery: callback_query_id missing")
-        return self.call("answerCallbackQuery", callback_query_id=callback_query_id)
+        return self.call("answerCallbackQuery", _http_timeout=_http_timeout,
+                         callback_query_id=callback_query_id)
 
 # --- pending-request registry, update routing, poll broker ------------------
 #
@@ -408,7 +412,9 @@ def route_update(update, cfg, tg):
                 i = -1
             _deliver(rid, options[i] if 0 <= i < len(options) else idx)
         try:
-            tg.answer_callback(cq.get("id"))
+            # short HTTP timeout: this ack runs inside the poll loop,
+            # possibly near the hook's SIGKILL deadline — bound the tail
+            tg.answer_callback(cq.get("id"), _http_timeout=10)
         except Exception as e:
             log_error(f"answerCallbackQuery failed: {e}")
         return
@@ -437,18 +443,22 @@ def route_update(update, cfg, tg):
                           "redelivered backlog, or the local clock is more "
                           "than 10 minutes ahead (clock skew)")
             return
+        # confirmations use a short HTTP timeout: these sends run inside the
+        # poll loop, possibly near the hook's SIGKILL deadline — bound the
+        # tail instead of hanging for the default 40s
         if cmd in ("/pause", "/resume"):
             set_paused(cmd == "/pause")
             try:
                 tg.send_message(chat_id, "Paused. Send /resume to turn notifications back on."
-                                if cmd == "/pause" else "Resumed.")
+                                if cmd == "/pause" else "Resumed.",
+                                _http_timeout=10)
             except Exception as e:
                 log_error(f"{cmd} confirmation failed: {e}")
         else:
             # unknown/typo'd command ("/resune"): never let it become the
             # answer to a live prompt
             try:
-                tg.send_message(chat_id, "Unknown command.")
+                tg.send_message(chat_id, "Unknown command.", _http_timeout=10)
             except Exception as e:
                 log_error(f"unknown-command reply failed: {e}")
         return
@@ -593,13 +603,16 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
     cfg = load_config() if cfg is None else cfg
     if tg is None:
         tg = Telegram(cfg.get("bot_token"))
-    prune_stale(cfg)
     inbox = _inbox_dir() / f"{rid}.json"
     lock_path = data_dir() / "poll.lock"
     # deadline math is monotonic so wall-clock jumps (NTP, DST, manual set)
     # can neither stretch nor cut the wait; message-date vs pending-created
     # comparisons stay wall-clock because they cross processes
     deadline = time.monotonic() + timeout
+    # prune AFTER fixing the deadline: a slow prune (huge pending dir, cold
+    # NFS) then eats wait budget instead of extending the whole wait past
+    # the hook's SIGKILL margin
+    prune_stale(cfg)
 
     def take_inbox():
         try:
@@ -768,23 +781,43 @@ def alert_gate(session_id, interval):
 
     True (and the session's timestamp file under <data>/alerts/ is stamped)
     when no alert was sent for this session within the last `interval`
-    seconds; False otherwise. Fail-quiet: on any OSError returns False —
-    a dropped alert is safer than a crashing (or spamming) alert channel.
+    seconds; False otherwise. Atomic under concurrent callers: creation
+    uses O_EXCL (exactly one racer wins) and restamping is serialized under
+    an flock on the stamp fd, with the mtime re-checked under the lock
+    (losers see the winner's fresh stamp and get False). Fail-quiet: on any
+    OSError returns False — a dropped alert is safer than a crashing (or
+    spamming) alert channel.
     """
     try:
         safe = ("".join(c for c in str(session_id) if c.isalnum() or c in "-_")
                 or "unknown")
         f = _subdir("alerts") / f"last_{safe}"
-        if f.exists():
-            if time.time() - f.stat().st_mtime <= interval:
-                return False
-            os.utime(f)  # restamp: the gate closes again for `interval`
+        try:
+            # O_EXCL: of N concurrent creators exactly one wins; the rest
+            # fall through to the restamp path and find a fresh mtime.
+            # O_NOFOLLOW: the stamp must never be created through a planted
+            # symlink (mirrors set_paused).
+            os.close(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | os.O_NOFOLLOW, 0o600))
             return True
-        # O_NOFOLLOW: the stamp must never be created through a planted
-        # symlink (mirrors set_paused)
-        os.close(os.open(f, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
-        return True
-    except OSError:
+        except FileExistsError:
+            pass
+        # Existing stamp: maybe stale. O_NOFOLLOW so a symlink swapped into
+        # the path can be neither locked nor stamped through (ELOOP ->
+        # False); follow_symlinks=False on the utime for the same reason.
+        fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            # re-check under the lock: a racer may have restamped while we
+            # waited, and only ONE caller per interval may alert
+            if time.time() - os.fstat(fd).st_mtime <= interval:
+                return False
+            os.utime(f, follow_symlinks=False)  # gate closes for `interval`
+            return True
+        finally:
+            os.close(fd)
+    except (OSError, NotImplementedError):
+        # NotImplementedError: platforms without utime follow_symlinks
         return False
 
 def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
@@ -853,6 +886,11 @@ def last_assistant_text(transcript_path, max_chars=800):
     """Text blocks of the LAST assistant entry in a Claude Code transcript
     (JSONL) that has any, truncated to max_chars. Returns "" on any problem;
     never raises."""
+    # reject non-path inputs BEFORE open(): open(True) means open(fd 1),
+    # and the with-block would then CLOSE stdout — killing the hook
+    # protocol for the rest of the process
+    if not isinstance(transcript_path, (str, os.PathLike)) or not transcript_path:
+        return ""
     try:
         result = ""
         with open(transcript_path) as f:

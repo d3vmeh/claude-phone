@@ -117,6 +117,28 @@ class TestTelegram(PhonelibTestCase):
         self.assertIn("invalid response body", str(cm.exception))
         self.assertNotIn("TOK", str(cm.exception))
 
+    def test_send_message_redacts_own_token_in_outbound_text(self):
+        # belt-and-braces: failure snippets/summaries we forward can echo
+        # our own token (e.g. a logged request path); never put it on the
+        # wire in a message body
+        self.fake.script["sendMessage"] = [{"message_id": 1}]
+        self.tg.send_message(42, "poll failed: /botTOK/getUpdates timed out")
+        text = self.fake.calls[0][1]["text"]
+        self.assertNotIn("TOK", text)
+        self.assertIn("/bot***/getUpdates", text)
+
+    def test_send_message_default_http_timeout(self):
+        self.fake.script["sendMessage"] = [{"message_id": 1}]
+        self.tg.send_message(42, "hi")
+        self.assertEqual(self.fake.timeouts, [40])
+
+    def test_send_message_and_answer_callback_accept_short_timeout(self):
+        self.fake.script["sendMessage"] = [{"message_id": 1}]
+        self.fake.script["answerCallbackQuery"] = [True]
+        self.tg.send_message(42, "hi", _http_timeout=10)
+        self.tg.answer_callback("cb1", _http_timeout=10)
+        self.assertEqual(self.fake.timeouts, [10, 10])
+
     def test_send_message_emoji_round_trip(self):
         self.fake.script["sendMessage"] = [{"message_id": 3}]
         self.tg.send_message(5, "ping 📳 café")

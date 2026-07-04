@@ -19,11 +19,13 @@ class FakeUrlopen:
     pops responses per API method from self.script[method] (list)."""
     def __init__(self):
         self.calls = []          # list of (method, params-dict)
+        self.timeouts = []       # HTTP timeout of each call, same order
         self.script = {}         # method -> list of result payloads (or Exception)
     def __call__(self, req, timeout=None):
         method = req.full_url.rsplit("/", 1)[-1]
         params = dict(urllib.parse.parse_qsl(req.data.decode())) if req.data else {}
         self.calls.append((method, params))
+        self.timeouts.append(timeout)
         queue = self.script.get(method, [])
         result = queue.pop(0) if queue else []
         if isinstance(result, Exception):

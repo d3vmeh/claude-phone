@@ -168,6 +168,41 @@ class TestAlertGateUnit(PhonelibTestCase):
         alerts = phonelib.data_dir() / "alerts"
         self.assertEqual([p.name for p in alerts.iterdir()], ["last_evil"])
 
+    def test_symlinked_stamp_neither_followed_nor_restamped(self):
+        # a planted symlink at the stamp path must never get a victim's
+        # mtime pushed through it (O_NOFOLLOW on the restamp open)
+        victim = phonelib.data_dir() / "victim"
+        victim.write_text("x")
+        past = time.time() - 1000
+        os.utime(victim, (past, past))
+        alerts = phonelib.data_dir() / "alerts"
+        alerts.mkdir(mode=0o700, exist_ok=True)
+        os.symlink(victim, alerts / "last_sym1")
+        self.assertFalse(phonelib.alert_gate("sym1", 120))
+        self.assertLess(victim.stat().st_mtime, past + 500)  # untouched
+
+    def test_concurrent_fresh_create_has_exactly_one_winner(self):
+        # O_EXCL create + flock-serialized restamp: N racers, 1 True
+        import subprocess, sys, tempfile
+        child = (
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "os.environ['CLAUDE_PLUGIN_DATA'] = sys.argv[2]\n"
+            "from lib import phonelib\n"
+            "while not os.path.exists(sys.argv[3]):\n"
+            "    pass\n"
+            "print(int(phonelib.alert_gate('race', 120)))\n")
+        from tests.hook_util import REPO
+        go = os.path.join(self._tmp.name, "go")
+        procs = [subprocess.Popen(
+            [sys.executable, "-c", child, str(REPO), self._tmp.name, go],
+            stdout=subprocess.PIPE) for _ in range(6)]
+        time.sleep(0.4)  # let every child reach the spin barrier
+        open(go, "w").close()
+        wins = sum(int(p.communicate(timeout=30)[0].strip() or 0)
+                   for p in procs)
+        self.assertEqual(wins, 1)
+
 
 class TestNotifySeamUnit(PhonelibTestCase):
     """Direct in-process tests of the CLAUDE_PHONE_FAKE seam in notify()."""
