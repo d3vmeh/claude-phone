@@ -10,12 +10,15 @@ the test instead of hanging the suite.
 """
 import json
 import queue
+import signal
 import subprocess
 import sys
 import threading
+import time
 import unittest
 
 from tests.hook_util import REPO, HookSubprocessTestCase
+from tests.util import FakeUrlopen, PhonelibTestCase
 from lib import phonelib
 
 SERVER = REPO / "mcp" / "server.py"
@@ -99,6 +102,22 @@ class McpServerTestCase(HookSubprocessTestCase):
         self.assertEqual(len(content), 1, content)
         self.assertEqual(content[0]["type"], "text")
         return content[0]["text"], bool(res.get("isError", False))
+
+    def recv_until_response(self, timeout=15):
+        """Read lines until a response (carries an id) arrives.
+
+        Returns (response, notifications-seen-before-it)."""
+        notes = []
+        deadline = time.monotonic() + timeout
+        while True:
+            msg = self.recv(timeout=max(0.1, deadline - time.monotonic()))
+            if "id" in msg:
+                return msg, notes
+            notes.append(msg)
+
+    def pending_files(self):
+        d = phonelib.data_dir() / "pending"
+        return list(d.glob("*.json")) if d.is_dir() else []
 
 
 class TestHandshake(McpServerTestCase):
@@ -380,6 +399,251 @@ class TestLifecycle(McpServerTestCase):
         self.assertIn("second?", asks[1]["text"])
         text3, _ = self.result_text(self.call_tool("phone_status", rid=3))
         self.assertIs(json.loads(text3)["configured"], True)
+
+
+class TestSlicedWait(McpServerTestCase):
+    """The 480s wait runs in short slices (CLAUDE_PHONE_SLICE overrides the
+    slice length for tests; CLAUDE_PHONE_FAKE_DELAY makes the fake ask take
+    real time) so the server can heartbeat, honor cancellation, and notice
+    EOF mid-wait."""
+
+    def test_progress_notifications_emitted_while_waiting(self):
+        self.enable("sess-A")
+        self.start_server(reply="Ship it", sid="sess-A",
+                          extra_env={"CLAUDE_PHONE_FAKE_DELAY": "2",
+                                     "CLAUDE_PHONE_SLICE": "0.3"})
+        self.initialize()
+        self.send({"jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                   "params": {"name": "ask_on_phone",
+                              "arguments": {"question": "go?"},
+                              "_meta": {"progressToken": "tok-1"}}})
+        resp, notes = self.recv_until_response()
+        self.assertEqual(resp["id"], 11)
+        text, is_error = self.result_text(resp)
+        self.assertEqual(text, "The user replied: Ship it")
+        self.assertFalse(is_error)
+
+        progress = [n for n in notes
+                    if n.get("method") == "notifications/progress"]
+        self.assertGreaterEqual(len(progress), 1, notes)
+        p = progress[0]["params"]
+        self.assertEqual(p["progressToken"], "tok-1")
+        self.assertEqual(p["total"], 480)
+        self.assertGreater(p["progress"], 0)
+        self.assertLess(p["progress"], p["total"])
+        self.assertIn("Waiting for phone reply", p["message"])
+        # progress must be monotonic across heartbeats
+        values = [n["params"]["progress"] for n in progress]
+        self.assertEqual(values, sorted(values))
+
+    def test_no_progress_without_token(self):
+        self.enable("sess-A")
+        self.start_server(reply="ok", sid="sess-A",
+                          extra_env={"CLAUDE_PHONE_FAKE_DELAY": "1",
+                                     "CLAUDE_PHONE_SLICE": "0.2"})
+        self.initialize()
+        self.send({"jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                   "params": {"name": "ask_on_phone",
+                              "arguments": {"question": "quiet?"}}})
+        resp, notes = self.recv_until_response()
+        self.assertEqual(resp["id"], 12)
+        self.assertEqual(notes, [])  # no token -> no heartbeats
+
+    def test_cancellation_mid_wait(self):
+        self.enable("sess-A")
+        self.start_server(reply="late", sid="sess-A",
+                          extra_env={"CLAUDE_PHONE_FAKE_DELAY": "8",
+                                     "CLAUDE_PHONE_SLICE": "0.2"})
+        self.initialize()
+        start = time.monotonic()
+        self.send({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                   "params": {"name": "ask_on_phone",
+                              "arguments": {"question": "slow?"}}})
+        time.sleep(0.5)
+        self.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                   "params": {"requestId": 5, "reason": "user gave up"}})
+        resp, _ = self.recv_until_response(timeout=6)
+        elapsed = time.monotonic() - start
+        self.assertEqual(resp["id"], 5)
+        text, is_error = self.result_text(resp)
+        self.assertTrue(is_error)
+        self.assertIn("Cancelled", text)
+        # answered promptly, NOT after the 8s fake delay ran out
+        self.assertLess(elapsed, 5)
+        # no pending request left to swallow a late reply
+        self.assertEqual(self.pending_files(), [])
+
+    def test_cancellation_for_other_id_is_ignored_mid_wait(self):
+        self.enable("sess-A")
+        self.start_server(reply="done", sid="sess-A",
+                          extra_env={"CLAUDE_PHONE_FAKE_DELAY": "1.5",
+                                     "CLAUDE_PHONE_SLICE": "0.2"})
+        self.initialize()
+        self.send({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                   "params": {"name": "ask_on_phone",
+                              "arguments": {"question": "q?"}}})
+        time.sleep(0.4)
+        self.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
+                   "params": {"requestId": 999}})
+        resp, _ = self.recv_until_response(timeout=10)
+        text, is_error = self.result_text(resp)
+        self.assertEqual(text, "The user replied: done")
+        self.assertFalse(is_error)
+
+    def test_eof_mid_wait_exits_quickly_and_cleans_up(self):
+        self.enable("sess-A")
+        # no scripted reply: the fake ask would block ~8s, but EOF must end
+        # the wait within about one slice
+        self.start_server(sid="sess-A",
+                          extra_env={"CLAUDE_PHONE_FAKE_DELAY": "8",
+                                     "CLAUDE_PHONE_SLICE": "0.2"})
+        self.initialize()
+        self.send({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                   "params": {"name": "ask_on_phone",
+                              "arguments": {"question": "q?"}}})
+        time.sleep(0.4)
+        start = time.monotonic()
+        self.proc.stdin.close()
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(self.pending_files(), [])
+
+    def test_request_arriving_mid_wait_is_served_after_in_order(self):
+        # only cancellation acts early; other requests queue FIFO behind the
+        # in-flight call and are answered once it completes
+        self.enable("sess-A")
+        self.start_server(reply="done", sid="sess-A",
+                          extra_env={"CLAUDE_PHONE_FAKE_DELAY": "1.5",
+                                     "CLAUDE_PHONE_SLICE": "0.2"})
+        self.initialize()
+        self.send({"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                   "params": {"name": "ask_on_phone",
+                              "arguments": {"question": "q?"}}})
+        time.sleep(0.3)
+        self.send({"jsonrpc": "2.0", "id": 21, "method": "ping"})
+        resp1, _ = self.recv_until_response(timeout=10)
+        self.assertEqual(resp1["id"], 20)
+        resp2 = self.recv()
+        self.assertEqual(resp2["id"], 21)
+        self.assertEqual(resp2["result"], {})
+
+    def test_ping_before_tool_call_regression(self):
+        self.enable("sess-A")
+        self.start_server(reply="ok", sid="sess-A")
+        self.initialize()
+        self.send({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        resp = self.recv()
+        self.assertEqual(resp["result"], {})
+        text, _ = self.result_text(
+            self.call_tool("ask_on_phone", {"question": "q?"}, rid=2))
+        self.assertEqual(text, "The user replied: ok")
+
+
+class TestSignals(McpServerTestCase):
+    def test_sigint_exits_zero_with_clean_stderr(self):
+        # Claude Code shutdown sends SIGINT then SIGTERM ~400ms later; the
+        # SIGINT window must not produce a KeyboardInterrupt traceback/130
+        self.start_server()
+        self.initialize()
+        self.proc.send_signal(signal.SIGINT)
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.assertEqual(self.proc.stderr.read(), b"")
+
+    def test_sigint_mid_wait_exits_zero_with_clean_stderr(self):
+        self.enable("sess-A")
+        self.start_server(sid="sess-A",
+                          extra_env={"CLAUDE_PHONE_FAKE_DELAY": "8",
+                                     "CLAUDE_PHONE_SLICE": "0.2"})
+        self.initialize()
+        self.send({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                   "params": {"name": "ask_on_phone",
+                              "arguments": {"question": "q?"}}})
+        time.sleep(0.4)
+        self.proc.send_signal(signal.SIGINT)
+        self.assertEqual(self.proc.wait(timeout=5), 0)
+        self.assertEqual(self.proc.stderr.read(), b"")
+
+
+class TestPhonelibSlicePrimitives(PhonelibTestCase):
+    """The phonelib pieces the sliced wait is built from, exercised on the
+    REAL broker path (FakeUrlopen transport, no fake seam)."""
+
+    def setUp(self):
+        super().setUp()
+        from tests.test_broker import configure
+        self.cfg = configure()
+        self.fake = FakeUrlopen()
+        self.tg = phonelib.Telegram("TOK", urlopen=self.fake)
+
+    def pending_files(self):
+        d = phonelib.data_dir() / "pending"
+        return list(d.glob("*.json")) if d.is_dir() else []
+
+    def test_send_question_returns_rid_and_registers_pending(self):
+        self.fake.script["sendMessage"] = [{"message_id": 42}]
+        rid = phonelib.send_question("s1", "pick", options=["A", "B"],
+                                     timeout=30, cfg=self.cfg, tg=self.tg)
+        self.assertIsNotNone(rid)
+        files = self.pending_files()
+        self.assertEqual(len(files), 1)
+        entry = json.loads(files[0].read_text())
+        self.assertEqual(entry["id"], rid)
+        self.assertEqual(entry["message_id"], 42)
+        self.assertEqual(entry["options"], ["A", "B"])
+        # message format identical to ask()'s: numbered options + hint
+        sent = next(c for c in self.fake.calls if c[0] == "sendMessage")
+        self.assertIn("1. A", sent[1]["text"])
+        self.assertIn("2. B", sent[1]["text"])
+        self.assertIn("Tap a button", sent[1]["text"])
+
+    def test_send_question_failure_returns_none_and_cleans_pending(self):
+        self.fake.script["sendMessage"] = [
+            phonelib.TelegramError("sendMessage: boom")]
+        rid = phonelib.send_question("s1", "q?", timeout=5,
+                                     cfg=self.cfg, tg=self.tg)
+        self.assertIsNone(rid)
+        self.assertEqual(self.pending_files(), [])
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertIn("ask send", log)
+
+    def test_wait_cleanup_false_keeps_pending_across_slices(self):
+        self.fake.script["sendMessage"] = [{"message_id": 7}]
+        rid = phonelib.send_question("s1", "q?", timeout=30,
+                                     cfg=self.cfg, tg=self.tg)
+        # slice 1: no reply yet — the pending must SURVIVE the timeout so a
+        # later slice (same rid) can still receive the reply
+        out = phonelib.wait_for_reply(rid, 0.3, cfg=self.cfg, tg=self.tg,
+                                      cleanup=False)
+        self.assertIsNone(out)
+        self.assertEqual(len(self.pending_files()), 1)
+        # reply lands between slices; slice 2 picks it up
+        from tests.test_broker import upd_message
+        self.fake.script["getUpdates"] = [[upd_message(1, 100, "yes do it")]]
+        out = phonelib.wait_for_reply(rid, 5, cfg=self.cfg, tg=self.tg,
+                                      cleanup=False)
+        self.assertEqual(out, "yes do it")
+        self.assertEqual(self.pending_files(), [])
+
+    def test_wait_default_cleanup_still_removes_pending_on_timeout(self):
+        self.fake.script["sendMessage"] = [{"message_id": 7}]
+        rid = phonelib.send_question("s1", "q?", timeout=30,
+                                     cfg=self.cfg, tg=self.tg)
+        out = phonelib.wait_for_reply(rid, 0.3, cfg=self.cfg, tg=self.tg)
+        self.assertIsNone(out)
+        self.assertEqual(self.pending_files(), [])
+
+    def test_fake_delay_seam_sleeps_before_reply(self):
+        import os
+        os.environ["CLAUDE_PHONE_FAKE"] = "1"
+        os.environ["CLAUDE_PHONE_FAKE_REPLY"] = "hi"
+        os.environ["CLAUDE_PHONE_FAKE_DELAY"] = "0.5"
+        self.addCleanup(os.environ.pop, "CLAUDE_PHONE_FAKE", None)
+        self.addCleanup(os.environ.pop, "CLAUDE_PHONE_FAKE_REPLY", None)
+        self.addCleanup(os.environ.pop, "CLAUDE_PHONE_FAKE_DELAY", None)
+        start = time.monotonic()
+        out = phonelib.ask("s1", "q?")
+        self.assertEqual(out, "hi")
+        self.assertGreaterEqual(time.monotonic() - start, 0.45)
 
 
 class TestImportable(unittest.TestCase):

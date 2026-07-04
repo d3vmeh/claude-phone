@@ -594,12 +594,19 @@ def prune_stale(cfg):
             except OSError:
                 pass
 
-def wait_for_reply(rid, timeout, cfg=None, tg=None):
+def wait_for_reply(rid, timeout, cfg=None, tg=None, cleanup=True):
     """Wait until someone (possibly us) routes a reply into our inbox.
 
     Whoever holds poll.lock long-polls Telegram and routes every update;
     the rest sleep and watch their own inbox file. Returns the reply text,
-    or None on timeout (the pending file is then cleaned up)."""
+    or None on timeout (the pending file is then cleaned up).
+
+    cleanup=False leaves the pending in place on timeout so the SAME rid
+    can be waited on again — sliced waits (the MCP server waits in short
+    slices to heartbeat/check cancellation between them) would otherwise
+    lose the question after the first empty slice: with the pending gone,
+    the broker drops the eventual reply as unroutable. A cleanup=False
+    caller owns the final cancel_request(rid)."""
     cfg = load_config() if cfg is None else cfg
     if tg is None:
         tg = Telegram(cfg.get("bot_token"))
@@ -734,10 +741,11 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
             lf.close()
         if not locked:
             time.sleep(1)  # someone else is polling; just watch the inbox
-    try:
-        (_pending_dir() / f"{rid}.json").unlink()
-    except OSError:
-        pass
+    if cleanup:
+        try:
+            (_pending_dir() / f"{rid}.json").unlink()
+        except OSError:
+            pass
     # the reply may have been routed in during our final sleep; don't drop
     # it on the floor (and don't leak the inbox file)
     if inbox.exists():
@@ -820,31 +828,24 @@ def alert_gate(session_id, interval):
         # NotImplementedError: platforms without utime follow_symlinks
         return False
 
-def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
-    """Send a question to the phone and wait for the reply.
+def send_question(session_id, text, options=None, timeout=None, cfg=None,
+                  tg=None):
+    """Register a pending request and send its question message to the
+    phone. Returns the rid to pass to wait_for_reply, or None when the
+    send failed (the pending is then already cancelled). Never raises.
 
-    With options, numbered choices plus inline buttons (2 per row) are
-    offered; the reply is the chosen option's label. Returns the reply text,
-    or None on timeout or any failure. Never raises.
+    This is the single source of truth for the question message format
+    (numbered options in the body, inline buttons 2 per row): ask()
+    composes it with one blocking wait_for_reply; the MCP server composes
+    it with SLICED wait_for_reply(cleanup=False) calls so it can emit
+    progress heartbeats and honor client cancellation between slices.
     """
-    # Test seam (see _fake_mode): record the question to
-    # data_dir()/fake_asks.jsonl (so tests can assert what was asked) and
-    # return the scripted CLAUDE_PHONE_FAKE_REPLY without any network or
-    # pending-registry work. "__timeout__" (the default) simulates no answer.
-    if _fake_mode():
-        try:
-            with open(data_dir() / "fake_asks.jsonl", "a") as f:
-                f.write(json.dumps({"session": session_id, "text": text,
-                                    "options": options, "timeout": timeout})
-                        + "\n")
-        except Exception:  # seam sits outside the try below; keep never-raises
-            pass
-        r = os.environ.get("CLAUDE_PHONE_FAKE_REPLY", "__timeout__")
-        return None if r == "__timeout__" else r
     try:
         cfg = load_config() if cfg is None else cfg
         tg = tg or Telegram(cfg["bot_token"])
         timeout = cfg["reply_timeout"] if timeout is None else timeout
+        # the pending carries the caller's FULL wait as its lifetime, so a
+        # sliced waiter's request is never pruned between short slices
         rid = new_request(session_id, options=options, timeout=timeout)
         buttons, body = None, text
         if options:
@@ -858,6 +859,49 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
         except Exception as e:
             log_error(f"ask send: {e}")
             cancel_request(rid)
+            return None
+        return rid
+    except Exception as e:
+        log_error(f"send_question: {e}")
+        return None
+
+def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
+    """Send a question to the phone and wait for the reply.
+
+    With options, numbered choices plus inline buttons (2 per row) are
+    offered; the reply is the chosen option's label. Returns the reply text,
+    or None on timeout or any failure. Never raises.
+    """
+    # Test seam (see _fake_mode): record the question to
+    # data_dir()/fake_asks.jsonl (so tests can assert what was asked) and
+    # return the scripted CLAUDE_PHONE_FAKE_REPLY without any network or
+    # pending-registry work. "__timeout__" (the default) simulates no answer.
+    # CLAUDE_PHONE_FAKE_DELAY=<seconds> sleeps before answering so callers'
+    # mid-wait behavior (the MCP server's progress heartbeats, cancellation
+    # and EOF handling) is observable in subprocess tests.
+    if _fake_mode():
+        try:
+            with open(data_dir() / "fake_asks.jsonl", "a") as f:
+                f.write(json.dumps({"session": session_id, "text": text,
+                                    "options": options, "timeout": timeout})
+                        + "\n")
+        except Exception:  # seam sits outside the try below; keep never-raises
+            pass
+        delay = os.environ.get("CLAUDE_PHONE_FAKE_DELAY") or ""
+        if delay.strip():
+            try:
+                time.sleep(max(0.0, min(float(delay), 30.0)))
+            except ValueError:
+                pass
+        r = os.environ.get("CLAUDE_PHONE_FAKE_REPLY", "__timeout__")
+        return None if r == "__timeout__" else r
+    try:
+        cfg = load_config() if cfg is None else cfg
+        tg = tg or Telegram(cfg["bot_token"])
+        timeout = cfg["reply_timeout"] if timeout is None else timeout
+        rid = send_question(session_id, text, options=options,
+                            timeout=timeout, cfg=cfg, tg=tg)
+        if rid is None:
             return None
         return wait_for_reply(rid, timeout, cfg=cfg, tg=tg)
     except Exception as e:
