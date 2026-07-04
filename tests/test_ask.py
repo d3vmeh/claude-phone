@@ -123,6 +123,16 @@ class TestNotify(AskTestCase):
         log = (phonelib.data_dir() / "error.log").read_text()
         self.assertIn("notify", log)
 
+    def test_poisoned_config_does_not_raise(self):
+        # valid-JSON-non-dict config: notify resolves cfg itself and must
+        # still fail open (defaults leave chat_id unset -> send skipped
+        # cleanly, no network, never a raise)
+        (phonelib.data_dir() / "config.json").write_text("[1,2,3]")
+        phonelib.notify("hi", tg=self.tg)  # must not raise
+        self.assertEqual(self.sent(), [])
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertTrue("notify" in log or "config.json" in log)
+
 
 class TestProjectTag(PhonelibTestCase):
     def test_explicit_path(self):

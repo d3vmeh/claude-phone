@@ -51,7 +51,11 @@ def load_config():
     f = data_dir() / "config.json"
     if f.exists():
         try:
-            cfg.update(json.loads(f.read_text()))
+            loaded = json.loads(f.read_text())
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+            else:
+                log_error("config.json not an object; using defaults")
         except (ValueError, OSError):
             log_error("config.json unreadable; using defaults")
     env_tok = os.environ.get("CLAUDE_PLUGIN_OPTION_BOT_TOKEN")
@@ -559,8 +563,8 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
 
 def notify(text, cfg=None, tg=None):
     """Fire-and-forget message to the phone. Never raises."""
-    cfg = load_config() if cfg is None else cfg
     try:
+        cfg = load_config() if cfg is None else cfg
         tg = tg or Telegram(cfg["bot_token"])
         tg.send_message(cfg["chat_id"], text)
     except Exception as e:

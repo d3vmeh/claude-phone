@@ -27,6 +27,14 @@ class TestConfig(PhonelibTestCase):
         (phonelib.data_dir() / "config.json").write_text("{nope")
         self.assertIsNone(phonelib.load_config()["bot_token"])
 
+    def test_valid_json_non_dict_config_returns_defaults(self):
+        (phonelib.data_dir() / "config.json").write_text("[1,2,3]")
+        cfg = phonelib.load_config()  # must not raise
+        self.assertIsNone(cfg["bot_token"])
+        self.assertEqual(cfg["reply_timeout"], 540)
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertIn("config.json", log)
+
     def test_save_leaves_no_temp_files(self):
         phonelib.save_config(phonelib.load_config())
         known = {"config.json", "sessions", "error.log", "paused"}
