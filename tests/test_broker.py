@@ -142,7 +142,10 @@ class TestWaitForReply(BrokerTestCase):
                 acquired.set()
                 time.sleep(1.0)
                 (phonelib.data_dir() / "inbox").mkdir(exist_ok=True)
-                (phonelib.data_dir() / "inbox" / f"{rid}.json").write_text(
+                # atomic: the waiter polls this path and must never observe
+                # a torn/partial write
+                phonelib._atomic_write(
+                    phonelib.data_dir() / "inbox" / f"{rid}.json",
                     json.dumps({"text": "from-holder"}))
                 # keep the lock until the waiter has returned so it can
                 # never become the poller during this test
