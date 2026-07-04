@@ -733,6 +733,8 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
 # Everything here is fail-open: hooks must never crash a Claude session over a
 # phone problem, so these wrap all failures into log_error + a soft return.
 
+_fake_warned = False  # one CLAUDE_PHONE_FAKE diagnostic per process
+
 def project_tag(cwd=None):
     """Short [dirname] prefix identifying the project a message is about."""
     try:
@@ -748,16 +750,24 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
     or None on timeout or any failure. Never raises.
     """
     # Test seam: hook scripts run as SUBPROCESSES in tests, where monkey-
-    # patching cannot reach. With CLAUDE_PHONE_FAKE set, record the question
-    # to data_dir()/fake_asks.jsonl (so tests can assert what was asked) and
+    # patching cannot reach. With CLAUDE_PHONE_FAKE set (to anything but a
+    # falsey "", "0", "false", "no"), record the question to
+    # data_dir()/fake_asks.jsonl (so tests can assert what was asked) and
     # return the scripted CLAUDE_PHONE_FAKE_REPLY without any network or
     # pending-registry work. "__timeout__" (the default) simulates no answer.
-    # Unset in real use, so production behavior is untouched.
-    if os.environ.get("CLAUDE_PHONE_FAKE"):
+    # Unset in real use, so production behavior is untouched; the log_error
+    # below makes a leaked env var diagnosable.
+    fake = os.environ.get("CLAUDE_PHONE_FAKE") or ""
+    if fake.strip().lower() not in ("", "0", "false", "no"):
+        global _fake_warned
+        if not _fake_warned:
+            _fake_warned = True
+            log_error("CLAUDE_PHONE_FAKE active; ask() bypassed")
         try:
             with open(data_dir() / "fake_asks.jsonl", "a") as f:
                 f.write(json.dumps({"session": session_id, "text": text,
-                                    "options": options}) + "\n")
+                                    "options": options, "timeout": timeout})
+                        + "\n")
         except Exception:  # seam sits outside the try below; keep never-raises
             pass
         r = os.environ.get("CLAUDE_PHONE_FAKE_REPLY", "__timeout__")

@@ -10,7 +10,7 @@ class PhonelibTestCase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         # once-per-process diagnostics must not leak between tests
         for flag in ("_flock_warned", "_skew_warned", "_config_warned",
-                     "_conflict_warned", "_stale_cmd_warned"):
+                     "_conflict_warned", "_stale_cmd_warned", "_fake_warned"):
             if hasattr(phonelib, flag):
                 setattr(phonelib, flag, False)
 

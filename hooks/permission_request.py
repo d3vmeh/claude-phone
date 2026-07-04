@@ -21,13 +21,51 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 _ALLOW = {"allow", "yes", "y", "approve", "ok"}
 _DENY = {"deny", "no", "n", "reject", "block"}
 
+# hooks.json wires 570s for this hook; stay under it. Claude Code SIGKILLs
+# the subprocess at that limit, which would orphan the phone question and
+# leave the terminal prompt unanswered, so our wait must always end first.
+HOOK_TIMEOUT_MARGIN = 30
+_MAX_WAIT = 570 - HOOK_TIMEOUT_MARGIN  # 540s
+
+
+def summarize_tool_input(tool_name, tool_input):
+    """Human-readable summary of a tool call for a phone screen.
+
+    Bash shows the command itself; file editors show the path plus short
+    old/new prefixes; everything else falls back to a JSON dump. The caller
+    applies the overall length cap.
+    """
+    if isinstance(tool_input, dict):
+        if tool_name == "Bash":
+            cmd = tool_input.get("command")
+            if isinstance(cmd, str) and cmd:
+                return cmd  # reads better than a JSON dump
+        elif tool_name in ("Edit", "Write", "NotebookEdit"):
+            path = tool_input.get("file_path") or tool_input.get("notebook_path")
+            if isinstance(path, str) and path:
+                lines = [path]
+                old = tool_input.get("old_string")
+                if isinstance(old, str) and old:
+                    lines.append(f"- old: {old[:200]}")
+                # new_string (Edit), content (Write), new_source (NotebookEdit)
+                for key in ("new_string", "content", "new_source"):
+                    new = tool_input.get(key)
+                    if isinstance(new, str) and new:
+                        lines.append(f"+ new: {new[:200]}")
+                        break
+                return "\n".join(lines)
+    return json.dumps(tool_input, ensure_ascii=False)
+
 
 def main():
     from lib import phonelib
 
     try:
-        data = json.loads(sys.stdin.read())
-    except (ValueError, UnicodeDecodeError):
+        # decode explicitly: sys.stdin's locale encoding (e.g. LANG=C ->
+        # ASCII) must not turn a non-ASCII payload into a silent no-opinion
+        data = json.loads(sys.stdin.buffer.read()
+                          .decode("utf-8", errors="replace"))
+    except ValueError:
         return  # malformed/empty stdin: no opinion
     if not isinstance(data, dict):
         return
@@ -38,20 +76,18 @@ def main():
         return  # fast path: no Telegram traffic when the mode is off
 
     tool_name = data.get("tool_name") or "?"
-    tool_input = data.get("tool_input")
-    detail = None
-    if tool_name == "Bash" and isinstance(tool_input, dict):
-        cmd = tool_input.get("command")
-        if isinstance(cmd, str) and cmd:
-            detail = cmd  # the command itself reads better than a JSON dump
-    if detail is None:
-        detail = json.dumps(tool_input, ensure_ascii=False)
-    detail = detail[:1000]
+    detail = summarize_tool_input(tool_name, data.get("tool_input"))[:1000]
+
+    timeout = cfg["permission_timeout"]
+    if timeout > _MAX_WAIT:
+        phonelib.log_error(f"permission_timeout {timeout} clamped to "
+                           f"{_MAX_WAIT}s (hooks.json kills the hook at 570s)")
+        timeout = _MAX_WAIT
 
     message = (f"\U0001f510 {phonelib.project_tag(data.get('cwd'))} "
                f"Claude wants to run {tool_name}:\n{detail}")
     reply = phonelib.ask(sid, message, options=["Allow", "Deny"],
-                         timeout=cfg["permission_timeout"], cfg=cfg)
+                         timeout=timeout, cfg=cfg)
 
     norm = reply.strip().lower() if isinstance(reply, str) else None
     if norm in _ALLOW:

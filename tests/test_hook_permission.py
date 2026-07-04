@@ -24,7 +24,7 @@ class HookPermissionTestCase(PhonelibTestCase):
     record the question to data_dir()/fake_asks.jsonl instead of touching
     Telegram, so these tests are hermetic."""
 
-    def run_hook(self, stdin=None, reply=None, fake=True):
+    def run_hook(self, stdin=None, reply=None, fake=True, extra_env=None):
         env = dict(os.environ)
         env.pop("CLAUDE_PLUGIN_OPTION_BOT_TOKEN", None)
         env["CLAUDE_PLUGIN_DATA"] = self._tmp.name
@@ -34,13 +34,17 @@ class HookPermissionTestCase(PhonelibTestCase):
             env["CLAUDE_PHONE_FAKE"] = "1"
         if reply is not None:
             env["CLAUDE_PHONE_FAKE_REPLY"] = reply
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [sys.executable, str(HOOK)],
             input=stdin if stdin is not None else payload(),
             capture_output=True, timeout=30, cwd=str(REPO), env=env)
 
-    def enable(self, sid="sess1"):
-        phonelib.save_config({"bot_token": "TOK", "chat_id": 42})
+    def enable(self, sid="sess1", **cfg_extra):
+        cfg = {"bot_token": "TOK", "chat_id": 42}
+        cfg.update(cfg_extra)
+        phonelib.save_config(cfg)
         phonelib.set_enabled(sid, True)
 
     def asks(self):
@@ -107,12 +111,29 @@ class TestDecisions(HookPermissionTestCase):
         self.assertIn("Bash", asks[0]["text"])
         self.assertIn("echo hi", asks[0]["text"])
         self.assertIn("[myproj]", asks[0]["text"])
+        self.assertEqual(asks[0]["timeout"], 300)  # default permission_timeout
+
+    def test_permission_timeout_clamped_to_hook_budget(self):
+        # hooks.json kills the hook at 570s; a user-set permission_timeout of
+        # 900 must be clamped so the wait ends before the SIGKILL
+        self.enable(permission_timeout=900)
+        p = self.run_hook(reply="Allow")
+        self.assertEqual(self.decision(p), "allow")
+        self.assertLessEqual(self.asks()[0]["timeout"], 540)
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertIn("clamp", log)
+
+    def test_small_permission_timeout_not_clamped(self):
+        self.enable(permission_timeout=120)
+        p = self.run_hook(reply="Allow")
+        self.assertEqual(self.decision(p), "allow")
+        self.assertEqual(self.asks()[0]["timeout"], 120)
 
     def test_deny_reply(self):
         self.enable()
         self.assertEqual(self.decision(self.run_hook(reply="Deny")), "deny")
 
-    def test_no_reply_means_deny(self):
+    def test_reply_text_no_means_deny(self):
         self.enable()
         self.assertEqual(self.decision(self.run_hook(reply="no")), "deny")
 
@@ -153,6 +174,47 @@ class TestMessageShape(HookPermissionTestCase):
         self.assertIn("?", text)               # tool_name missing -> "?"
         self.assertIn('"file_path"', text)     # JSON dump of tool_input
 
+    def test_utf8_payload_survives_c_locale(self):
+        # LANG=C must not turn a non-ASCII payload into a silent no-opinion
+        self.enable()
+        p = self.run_hook(stdin=payload(command="echo \U0001f680 héllo"),
+                          reply="Allow",
+                          extra_env={"LANG": "C", "LC_ALL": "C"})
+        self.assertEqual(self.decision(p), "allow")
+        self.assertIn("héllo", self.asks()[0]["text"])
+
+    def test_edit_tool_readable_summary(self):
+        self.enable()
+        stdin = json.dumps({
+            "session_id": "sess1", "cwd": "/home/user/myproj",
+            "hook_event_name": "PermissionRequest", "tool_name": "Edit",
+            "tool_input": {"file_path": "/home/user/myproj/app.py",
+                           "old_string": "a = 1\n" * 100,
+                           "new_string": "a = 2\n" * 100}}).encode()
+        p = self.run_hook(stdin=stdin, reply="Allow")
+        self.assertEqual(self.decision(p), "allow")
+        text = self.asks()[0]["text"]
+        self.assertIn("/home/user/myproj/app.py", text)
+        self.assertIn("- old: a = 1", text)
+        self.assertIn("+ new: a = 2", text)
+        self.assertNotIn('{"file_path"', text)  # no raw JSON blob
+        self.assertLessEqual(len(text), 1100)   # old/new prefixes capped
+
+    def test_write_tool_shows_content_prefix(self):
+        self.enable()
+        stdin = json.dumps({
+            "session_id": "sess1", "cwd": "/home/user/myproj",
+            "hook_event_name": "PermissionRequest", "tool_name": "Write",
+            "tool_input": {"file_path": "/home/user/myproj/new.py",
+                           "content": "print('hello world')\n" + "z" * 3000}}
+            ).encode()
+        p = self.run_hook(stdin=stdin, reply="Allow")
+        self.assertEqual(self.decision(p), "allow")
+        text = self.asks()[0]["text"]
+        self.assertIn("/home/user/myproj/new.py", text)
+        self.assertIn("+ new: print('hello world')", text)
+        self.assertNotIn('{"file_path"', text)
+
 
 class TestFakeSeamUnit(PhonelibTestCase):
     """Direct in-process tests of the CLAUDE_PHONE_FAKE seam in ask()."""
@@ -170,20 +232,47 @@ class TestFakeSeamUnit(PhonelibTestCase):
 
     def test_scripted_reply_returned_and_question_recorded(self):
         self.set_fake("sure")
-        r = phonelib.ask("s1", "question?", options=["A", "B"])
+        r = phonelib.ask("s1", "question?", options=["A", "B"], timeout=77)
         self.assertEqual(r, "sure")
         self.assertEqual(self.read_asks(),
                          [{"session": "s1", "text": "question?",
-                           "options": ["A", "B"]}])
+                           "options": ["A", "B"], "timeout": 77}])
 
     def test_timeout_sentinel_returns_none_but_still_records(self):
         self.set_fake("__timeout__")
         self.assertIsNone(phonelib.ask("s2", "hello"))
         self.assertEqual(self.read_asks(),
-                         [{"session": "s2", "text": "hello", "options": None}])
+                         [{"session": "s2", "text": "hello", "options": None,
+                           "timeout": None}])
 
     def test_reply_env_absent_defaults_to_timeout(self):
         self.set_fake()
         os.environ.pop("CLAUDE_PHONE_FAKE_REPLY", None)
         self.assertIsNone(phonelib.ask("s3", "hi"))
         self.assertEqual(len(self.read_asks()), 1)
+
+    def test_seam_engagement_leaves_diagnostic(self):
+        # a CLAUDE_PHONE_FAKE var leaked into a real session must be findable
+        self.set_fake("sure")
+        phonelib.ask("s1", "q")
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertIn("CLAUDE_PHONE_FAKE active", log)
+        # once per process, not per ask
+        phonelib.ask("s1", "q2")
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertEqual(log.count("CLAUDE_PHONE_FAKE active"), 1)
+
+    def test_falsey_fake_values_do_not_engage_seam(self):
+        from tests.util import FakeUrlopen
+        cfg = phonelib.load_config()
+        cfg.update({"bot_token": "TOK", "chat_id": 42})
+        for val in ("0", "false", "no", "", "FALSE", " No "):
+            os.environ["CLAUDE_PHONE_FAKE"] = val
+            self.addCleanup(os.environ.pop, "CLAUDE_PHONE_FAKE", None)
+            tg = phonelib.Telegram("TOK", urlopen=FakeUrlopen())
+            # unscripted sendMessage yields a bogus result -> ask fails soft
+            # on the real (non-seam) path and returns None without recording
+            self.assertIsNone(phonelib.ask("s1", "q", timeout=1, cfg=cfg,
+                                           tg=tg), val)
+            self.assertFalse(
+                (phonelib.data_dir() / "fake_asks.jsonl").exists(), val)
