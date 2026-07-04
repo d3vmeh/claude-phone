@@ -188,6 +188,30 @@ class SkillTest(unittest.TestCase):
         self.assertIn("mcp__phone__phone_status", self.text)
 
 
+class StandaloneScriptsTest(unittest.TestCase):
+    """scripts/pair.py and scripts/live_smoke.py are manual tools: they
+    ship in the plugin (invoked via python3, like phone_ctl.py) but must
+    never be wired into hooks.json — live_smoke in particular talks to the
+    REAL Telegram API and may only ever run when a human/orchestrator
+    invokes it explicitly."""
+
+    SCRIPTS = ("scripts/pair.py", "scripts/live_smoke.py")
+
+    def test_scripts_exist_and_are_python3_invocable(self):
+        for rel in self.SCRIPTS:
+            p = REPO / rel
+            self.assertTrue(p.is_file(), f"{rel} missing")
+            first = p.read_text(encoding="utf-8").splitlines()[0]
+            self.assertEqual(first, "#!/usr/bin/env python3", rel)
+
+    def test_scripts_are_wired_nowhere_in_hooks_json(self):
+        cfg = load(HOOKS_JSON)
+        wired = json.dumps([h for _e, _b, h in hook_entries(cfg)])
+        for rel in self.SCRIPTS:
+            self.assertNotIn(Path(rel).name, wired,
+                             f"{rel} must not be hook-wired")
+
+
 class McpServerConfigTest(unittest.TestCase):
     def test_mcp_server_config_shape(self):
         plugin = load(PLUGIN_JSON)
