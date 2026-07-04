@@ -449,7 +449,11 @@ class TestSlicedWait(McpServerTestCase):
         self.assertEqual(resp["id"], 12)
         self.assertEqual(notes, [])  # no token -> no heartbeats
 
-    def test_cancellation_mid_wait(self):
+    def test_cancellation_mid_wait_sends_no_response_for_that_id(self):
+        # MCP spec: receivers SHOULD NOT respond to cancelled requests (the
+        # TS SDK logs unknown-id errors otherwise) — after the cancellation
+        # NOTHING may be written for id 5; the next response on the wire
+        # belongs to the next request
         self.enable("sess-A")
         self.start_server(reply="late", sid="sess-A",
                           extra_env={"CLAUDE_PHONE_FAKE_DELAY": "8",
@@ -462,14 +466,16 @@ class TestSlicedWait(McpServerTestCase):
         time.sleep(0.5)
         self.send({"jsonrpc": "2.0", "method": "notifications/cancelled",
                    "params": {"requestId": 5, "reason": "user gave up"}})
-        resp, _ = self.recv_until_response(timeout=6)
+        # the wait ends promptly (well before the 8s fake delay) and the
+        # server serves the NEXT request without ever answering id 5
+        self.send({"jsonrpc": "2.0", "id": 6, "method": "ping"})
+        resp, notes = self.recv_until_response(timeout=6)
         elapsed = time.monotonic() - start
-        self.assertEqual(resp["id"], 5)
-        text, is_error = self.result_text(resp)
-        self.assertTrue(is_error)
-        self.assertIn("Cancelled", text)
-        # answered promptly, NOT after the 8s fake delay ran out
+        self.assertEqual(resp["id"], 6, resp)  # id 5 was never answered
+        self.assertEqual(notes, [])
         self.assertLess(elapsed, 5)
+        # and no stray id-5 response follows later either
+        self.assert_no_response(grace=1.0)
         # no pending request left to swallow a late reply
         self.assertEqual(self.pending_files(), [])
 
@@ -631,6 +637,56 @@ class TestPhonelibSlicePrimitives(PhonelibTestCase):
         out = phonelib.wait_for_reply(rid, 0.3, cfg=self.cfg, tg=self.tg)
         self.assertIsNone(out)
         self.assertEqual(self.pending_files(), [])
+
+    def test_mid_wait_cancellation_withdraws_pending_and_drops_late_reply(self):
+        # REAL broker path (send_question + _BrokerWait + _sliced_wait), no
+        # fake seam: a cancellation between slices must remove the pending
+        # file, and a reply routed afterwards must be unroutable (no inbox
+        # entry) instead of being handed to a withdrawn question.
+        import os
+        import urllib.request
+        from mcp import server
+        # _BrokerWait's wait_for_reply slices construct their own Telegram
+        # client; point the module-level urlopen at the scripted fake so the
+        # whole path stays hermetic (getUpdates unscripted -> always [])
+        orig = urllib.request.urlopen
+        urllib.request.urlopen = self.fake
+        self.addCleanup(setattr, urllib.request, "urlopen", orig)
+        os.environ["CLAUDE_PHONE_SLICE"] = "0.1"
+        self.addCleanup(os.environ.pop, "CLAUDE_PHONE_SLICE", None)
+
+        self.fake.script["sendMessage"] = [{"message_id": 9}]
+        rid = phonelib.send_question("s1", "q?", options=["A", "B"],
+                                     timeout=30, cfg=self.cfg, tg=self.tg)
+        self.assertIsNotNone(rid)
+        self.assertEqual(len(self.pending_files()), 1)
+
+        class CancelCtx:
+            """Reports a cancellation for the in-flight id at the first
+            between-slice check; never EOF, never writes."""
+            def take_cancellation(self, req_id):
+                return True
+
+            def eof_seen(self):
+                return False
+
+            def write(self, obj):
+                raise AssertionError("nothing may be written mid-cancel")
+
+        waiter = server._BrokerWait(rid, self.cfg)
+        outcome, reply = server._sliced_wait(waiter, 30, ctx=CancelCtx(),
+                                             req_id=5)
+        self.assertEqual(outcome, "cancelled")
+        self.assertIsNone(reply)
+        self.assertEqual(self.pending_files(), [])  # withdrawn
+
+        # a reply routed after the withdrawal produces NO inbox entry
+        from tests.test_broker import upd_message
+        phonelib.route_update(upd_message(1, 100, "too late"),
+                              self.cfg, self.tg)
+        inbox = phonelib.data_dir() / "inbox"
+        self.assertEqual(list(inbox.glob("*.json")) if inbox.is_dir() else [],
+                         [])
 
     def test_fake_delay_seam_sleeps_before_reply(self):
         import os

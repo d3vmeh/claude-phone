@@ -1,4 +1,4 @@
-import json, os, time
+import json, os, time, unittest
 
 from tests.hook_util import REPO, HookSubprocessTestCase
 from tests.util import PhonelibTestCase
@@ -134,6 +134,17 @@ class TestAlerts(HookFailureTestCase):
         notes = self.notifies()
         self.assertEqual(len(notes), 1)
         self.assertIn("héllo", notes[0]["text"])
+
+
+class TestAlertHttpTimeoutWiring(unittest.TestCase):
+    """Drift guard: the hook must keep passing the short HTTP timeout.
+    hooks.json marks the hook async, but "async" is not a documented hook
+    field — if ignored, notify() runs synchronously in the turn and must
+    not hang for the default 40s."""
+
+    def test_hook_source_passes_short_http_timeout(self):
+        src = (REPO / "hooks" / "post_tool_failure.py").read_text()
+        self.assertIn("_http_timeout=10", src)
 
 
 class TestAlertGateUnit(PhonelibTestCase):

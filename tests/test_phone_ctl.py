@@ -112,6 +112,41 @@ class OnOffTest(CtlTestCase):
         self.assertIn("(no session id", p.stdout)
 
 
+class DataDirFlagTest(CtlTestCase):
+    """--data-dir/--session as pre-subcommand flags: the permission-safe
+    replacement for the env-assignment prefix commands/phone.md used to
+    carry (see the allowed-tools rationale there)."""
+
+    def test_data_dir_flag_overrides_env(self):
+        alt = Path(self._tmp.name) / "alt"
+        p = self.run_ctl("--data-dir", str(alt), "pause")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue((alt / "paused").exists())     # wrote to the override
+        self.assertFalse(phonelib.is_paused())          # not to the env dir
+        self.assertIn(str(alt), p.stdout)                # resolved dir echoed
+
+    def test_empty_data_dir_flag_is_ignored(self):
+        # phone.md substitutes --data-dir "${CLAUDE_PLUGIN_DATA}" verbatim,
+        # which is "" when unset; "" must mean "use the environment/default"
+        p = self.run_ctl("--data-dir", "", "pause")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(phonelib.is_paused())  # env CLAUDE_PLUGIN_DATA dir
+
+    def test_top_level_session_flag_before_subcommand(self):
+        self.seed_config()
+        p = self.run_ctl("--session", "s9", "on")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(phonelib.is_enabled("s9"))
+        self.assertIn("s9", p.stdout)
+
+    def test_empty_top_level_session_flag_is_ignored(self):
+        self.seed_config()
+        p = self.run_ctl("--session", "", "on")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("(no session id", p.stdout)  # fell back to global
+        self.assertTrue(phonelib.is_enabled(None))
+
+
 class StatusTest(CtlTestCase):
     def test_status_unconfigured(self):
         p = self.run_ctl("status")
@@ -416,10 +451,11 @@ class PhoneMdTest(unittest.TestCase):
         body = text.split("---", 2)[2]
         self.assertIn("${CLAUDE_PLUGIN_ROOT}/scripts/phone_ctl.py", body)
         self.assertIn("$ARGUMENTS", body)
-        # parity guard: the command must pass the plugin env through so
-        # /phone resolves the SAME data dir the hooks use
-        self.assertIn("CLAUDE_PLUGIN_DATA", body)
-        self.assertIn("CLAUDE_SESSION_ID", body)
+        # parity guard: the command must pass the plugin data dir and session
+        # id through (as FLAGS, never env-assignment prefixes) so /phone
+        # resolves the SAME data dir the hooks use
+        self.assertIn('--data-dir "${CLAUDE_PLUGIN_DATA}"', body)
+        self.assertIn('--session "${CLAUDE_SESSION_ID}"', body)
 
     def test_allowed_tools_is_scoped_to_phone_ctl_not_bare_bash(self):
         text = self._text()
@@ -432,6 +468,21 @@ class PhoneMdTest(unittest.TestCase):
         self.assertEqual(rules[0].strip(), "", line)  # nothing but Bash(...)
         for rule in rules[1:]:
             self.assertIn("phone_ctl.py", rule, line)
+            # SHIP BLOCKER guard: a rule like Bash(CLAUDE_PLUGIN_DATA=* python3
+            # ...) auto-approves arbitrary env injection — PYTHONPATH or
+            # LD_PRELOAD can ride the same wildcard before python3. Every
+            # rule must start at the interpreter, never at an env assignment.
+            self.assertTrue(
+                rule.startswith('python3 "${CLAUDE_PLUGIN_ROOT}'),
+                f"rule must start with python3, not an env prefix: {rule!r}")
+
+    def test_body_invocation_has_no_env_assignment_prefix(self):
+        body = self._text().split("---", 2)[2]
+        cmd_lines = [l for l in body.splitlines()
+                     if "phone_ctl.py" in l and "$ARGUMENTS" in l]
+        self.assertEqual(len(cmd_lines), 1, cmd_lines)
+        self.assertTrue(cmd_lines[0].strip().startswith("python3 "),
+                        cmd_lines[0])
 
     def test_body_mentions_unpair_and_argument_hygiene(self):
         text = self._text()

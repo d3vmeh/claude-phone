@@ -13,9 +13,12 @@ that contract:
 Parity note: hooks run with CLAUDE_PLUGIN_DATA set by Claude Code, while
 this script may run via the Bash tool where it could be unset — different
 data dirs would make `/phone on` silently ineffective. commands/phone.md
-passes the env through explicitly, and every subcommand here surfaces the
-RESOLVED data dir (status/on always; the rest whenever an override is
-active) so a mismatch is visible instead of mysterious.
+passes the data dir through explicitly (as --data-dir, NOT as an env-var
+assignment prefix: an env-prefix glob in allowed-tools would auto-approve
+arbitrary env injection such as PYTHONPATH/LD_PRELOAD riding the same
+wildcard), and every subcommand here surfaces the RESOLVED data dir
+(status/on always; the rest whenever an override is active) so a mismatch
+is visible instead of mysterious.
 """
 import argparse
 import os
@@ -46,7 +49,11 @@ def _data_dir_note():
 
 
 def _resolve_session(args):
-    return args.session or os.environ.get("CLAUDE_SESSION_ID") or None
+    # empty strings are treated as absent everywhere: phone.md substitutes
+    # --session "${CLAUDE_SESSION_ID}" verbatim, which is "" when the
+    # variable is unset, and "" must mean "no session", not a session named ""
+    return (args.session or getattr(args, "session_top", None)
+            or os.environ.get("CLAUDE_SESSION_ID") or None)
 
 
 def cmd_on(args):
@@ -207,6 +214,18 @@ def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="phone_ctl",
         description="Control claude-phone forwarding from the terminal.")
+    # --data-dir/--session as PRE-subcommand flags: commands/phone.md invokes
+    # this script with them so its allowed-tools grant can be a single rule
+    # scoped to `python3 <script> *`. The alternative — env-var assignments
+    # before python3, matched by an allowed-tools glob — would auto-approve
+    # arbitrary env injection (PYTHONPATH/LD_PRELOAD can ride the same
+    # wildcard that admits CLAUDE_PLUGIN_DATA=...).
+    ap.add_argument("--data-dir", default=None, dest="data_dir",
+                    help="data directory override (empty string is ignored; "
+                         "default: $CLAUDE_PLUGIN_DATA)")
+    ap.add_argument("--session", default=None, dest="session_top",
+                    help="session id (empty string is ignored; default: "
+                         "$CLAUDE_SESSION_ID)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name, fn, help_ in (
             ("on", cmd_on, "enable forwarding for this session"),
@@ -225,6 +244,13 @@ def main(argv=None):
                            help="bot token from @BotFather")
         p.set_defaults(fn=fn)
     args = ap.parse_args(argv)
+    # FIRST, before any phonelib.data_dir() use: every state read/write below
+    # resolves the data dir from CLAUDE_PLUGIN_DATA, so the override must be
+    # in the environment before the first touch. A non-empty --data-dir wins
+    # over an inherited env var; "" (phone.md substitutes the possibly-unset
+    # ${CLAUDE_PLUGIN_DATA} verbatim) is treated as absent.
+    if args.data_dir:
+        os.environ["CLAUDE_PLUGIN_DATA"] = args.data_dir
     return args.fn(args)
 
 

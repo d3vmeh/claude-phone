@@ -143,6 +143,19 @@ class TestNotify(AskTestCase):
         self.assertEqual(len(self.sent()), 1)
         self.assertEqual(self.sent()[0][1]["text"], "build done")
 
+    def test_http_timeout_param_flows_to_the_wire(self):
+        # post_tool_failure passes _http_timeout=10 so a failure alert can
+        # never stall a turn for the default 40s if the hook runs sync
+        # ("async" is not a documented hooks.json field)
+        self.fake.script["sendMessage"] = [{"message_id": 3}]
+        phonelib.notify("alert", cfg=self.cfg, tg=self.tg, _http_timeout=10)
+        self.assertEqual(self.fake.timeouts, [10])
+
+    def test_default_http_timeout_is_40(self):
+        self.fake.script["sendMessage"] = [{"message_id": 3}]
+        phonelib.notify("hi", cfg=self.cfg, tg=self.tg)
+        self.assertEqual(self.fake.timeouts, [40])
+
     def test_failure_does_not_raise_and_logs(self):
         self.fake.script["sendMessage"] = [
             phonelib.TelegramError("sendMessage: down")]

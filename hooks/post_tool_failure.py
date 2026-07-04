@@ -46,9 +46,13 @@ def main():
     snippet = str(data.get("error") or data.get("tool_response") or "")[:400]
     if not snippet:
         snippet = "(no error detail)"
+    # _http_timeout=10: hooks.json marks this hook "async": true, but async
+    # is not a documented hook field — if a Claude Code version ignores it,
+    # this send runs synchronously inside the turn, so keep it short. A
+    # dropped alert beats a 40s stall on every tool failure.
     phonelib.notify(f"⚠️ {phonelib.project_tag(data.get('cwd'))} "
                     f"{data.get('tool_name') or '?'} failed:\n{snippet}",
-                    cfg=cfg)
+                    cfg=cfg, _http_timeout=10)
 
 
 if __name__ == "__main__":

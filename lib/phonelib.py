@@ -791,6 +791,14 @@ def capture_first_chat(tg, timeout=60, cfg=None, expected_text=None):
     coexists with pairing, but must never be raced). The advanced offset
     and its token fingerprint are maintained with the same helpers
     wait_for_reply uses, so consumed updates are not redelivered to it.
+
+    Deliberately does NOT route_update the non-matching updates it consumes:
+    pairing runs while the plugin is unconfigured (no trusted chat_id), so
+    there is no concurrent broker whose replies could be starved, and
+    routing through an unconfigured cfg would just drop everything anyway.
+    Documented residual: a mid-flight RE-pair (unpair + pair) with a very
+    long timeout could consume a live session's reply — acceptable, since
+    unpair already tears down the trusted channel.
     """
     if expected_text is not None:
         # normalize once; the same strip+upper is applied to message text
@@ -1043,8 +1051,12 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
         log_error(f"ask: {e}")
         return None
 
-def notify(text, cfg=None, tg=None):
-    """Fire-and-forget message to the phone. Never raises."""
+def notify(text, cfg=None, tg=None, _http_timeout=40):
+    """Fire-and-forget message to the phone. Never raises.
+
+    _http_timeout bounds the sendMessage HTTP call: callers that may run
+    synchronously inside a turn (see hooks/post_tool_failure.py) pass a
+    short value so a slow Telegram cannot stall the session."""
     # Test seam (see _fake_mode): record the message to
     # data_dir()/fake_notifies.jsonl instead of any network work.
     if _fake_mode():
@@ -1058,7 +1070,7 @@ def notify(text, cfg=None, tg=None):
         _log_data_dir_once()
         cfg = load_config() if cfg is None else cfg
         tg = tg or Telegram(cfg["bot_token"])
-        tg.send_message(cfg["chat_id"], text)
+        tg.send_message(cfg["chat_id"], text, _http_timeout=_http_timeout)
     except Exception as e:
         log_error(f"notify: {e}")
 

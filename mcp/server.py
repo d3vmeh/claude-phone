@@ -104,6 +104,14 @@ class InvalidParams(ValueError):
     """Raised by tool handlers for caller mistakes -> JSON-RPC -32602."""
 
 
+# Returned instead of a response dict when NOTHING may be written for the
+# request: per the MCP spec, receivers SHOULD NOT send a response for a
+# request that was cancelled via notifications/cancelled (the TS SDK logs
+# unknown-id errors when one arrives anyway). handle_line/serve skip the
+# write entirely when they see this sentinel.
+NO_RESPONSE = object()
+
+
 def _session_id():
     # The MCP server process may or may not inherit CLAUDE_SESSION_ID;
     # fall back to a stable "mcp" scope (empty string counts as unset)
@@ -416,8 +424,10 @@ def _ask_on_phone(args, ctx=None, req_id=None, progress_token=None):
     outcome, reply = _sliced_wait(waiter, total, ctx=ctx, req_id=req_id,
                                   progress_token=progress_token)
     if outcome == "cancelled":
-        return _tool_text("Cancelled by client; the phone question was "
-                          "withdrawn.", is_error=True)
+        # the pending was already withdrawn (waiter.abort); per the MCP
+        # spec no response may be sent for a cancelled request id, so the
+        # whole result is dropped rather than answered with an error text
+        return NO_RESPONSE
     if outcome == "eof":
         # client is gone; this response is best-effort (serve() exits next)
         return _tool_text("Client disconnected; the phone question was "
@@ -470,8 +480,10 @@ def _tools_call(rid, params, ctx=None):
     if name == "ask_on_phone":
         meta = params.get("_meta")
         token = meta.get("progressToken") if isinstance(meta, dict) else None
-        return _result(rid, _ask_on_phone(args, ctx=ctx, req_id=rid,
-                                          progress_token=token))
+        out = _ask_on_phone(args, ctx=ctx, req_id=rid, progress_token=token)
+        if out is NO_RESPONSE:  # cancelled mid-wait: never answer this id
+            return NO_RESPONSE
+        return _result(rid, out)
     if name == "phone_status":
         return _result(rid, _phone_status())
     raise InvalidParams(f"unknown tool: {name!r}")
@@ -498,7 +510,8 @@ def _dispatch(rid, req, ctx=None):
 
 def handle_line(raw, ctx=None):
     """One input line -> one response dict, or None when nothing must be
-    sent (blank line, unparseable garbage, notification)."""
+    sent (blank line, unparseable garbage, notification, or a request that
+    was cancelled mid-wait — see NO_RESPONSE)."""
     line = raw.decode("utf-8", errors="replace").strip()
     if not line:
         return None
@@ -517,7 +530,10 @@ def handle_line(raw, ctx=None):
         return None  # notification (notifications/initialized etc.): silence
     rid = req.get("id")
     try:
-        return _dispatch(rid, req, ctx=ctx)
+        resp = _dispatch(rid, req, ctx=ctx)
+        # NO_RESPONSE: the request was cancelled mid-wait; MCP receivers
+        # SHOULD NOT respond to cancelled requests, so write nothing
+        return None if resp is NO_RESPONSE else resp
     except InvalidParams as e:
         return _error(rid, -32602, str(e))
     except Exception as e:

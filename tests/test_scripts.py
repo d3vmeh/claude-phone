@@ -78,6 +78,15 @@ class PairSubprocessTest(ScriptTestCase):
         self.assertIn("already paired (chat 42)", p.stdout)
         self.assertNotIn("SECRETTOKEN", p.stdout + p.stderr)
 
+    def test_already_paired_with_code_passed_still_short_circuits_exit_0(self):
+        # an orchestrator may retry pair.py with the same --code after a
+        # success; the short-circuit must win before any code validation
+        phonelib.save_config({"bot_token": "SECRETTOKEN", "chat_id": 42})
+        p = self.run_script(PAIR, "--code", "AB12CD")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("already paired (chat 42)", p.stdout)
+        self.assertNotIn("SECRETTOKEN", p.stdout + p.stderr)
+
     def test_no_token_exits_1_with_setup_pointer(self):
         p = self.run_script(PAIR, "--code", "AB12CD")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
