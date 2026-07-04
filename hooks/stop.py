@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Stop hook: when phone mode is on, text the user a done-summary via
+Telegram and wait for a reply; a substantive reply becomes the next
+instruction.
+
+Contract with Claude Code:
+- JSON payload on stdin (session_id, cwd, transcript_path,
+  stop_hook_active, ...).
+- Printing {"decision": "block", "reason": <text>} blocks the stop; the
+  reason is injected back to Claude as the next user instruction.
+- Exit 0 with NO output = allow the stop normally (session goes idle).
+
+Fail-open everywhere: a crashing hook can break the user's session, so any
+problem at all means exit 0 silently.
+"""
+import json, os, sys
+from pathlib import Path
+
+# The hook is run as `python3 <script>` from an arbitrary cwd; make the
+# plugin root importable regardless.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# hooks.json wires 570s for this hook; stay under it. Claude Code SIGKILLs
+# the subprocess at that limit, which would orphan the phone question and
+# leave the stop hanging, so our wait must always end first.
+HOOK_TIMEOUT_MARGIN = 30
+_MAX_WAIT = 570 - HOOK_TIMEOUT_MARGIN  # 540s
+
+# replies meaning "nothing more to do": let the session go idle
+_ACK = {"ok", "k", "okay", "done", "stop", "\U0001f44d", "thanks",
+        "thank you", ""}
+
+
+def main():
+    from lib import phonelib
+
+    try:
+        # decode explicitly: sys.stdin's locale encoding (e.g. LANG=C ->
+        # ASCII) must not crash the hook on a non-ASCII payload
+        data = json.loads(sys.stdin.buffer.read()
+                          .decode("utf-8", errors="replace"))
+    except ValueError:
+        return  # malformed/empty stdin: allow the stop
+    if not isinstance(data, dict):
+        return
+
+    # A blocked stop makes Claude continue, and its NEXT stop re-fires this
+    # hook with stop_hook_active=true; asking the phone again would loop
+    # forever. Must precede the active() check and any Telegram traffic.
+    if data.get("stop_hook_active"):
+        return
+
+    sid = data.get("session_id", "")
+    cfg = phonelib.load_config()
+    if not phonelib.active(sid, cfg):
+        return  # fast path: no Telegram traffic when the mode is off
+
+    # "or ''" so a payload without transcript_path degrades to the
+    # placeholder instead of TypeErroring inside last_assistant_text
+    summary = (phonelib.last_assistant_text(data.get("transcript_path") or "")
+               or "(no summary available)")
+    message = (f"✅ {phonelib.project_tag(data.get('cwd'))} Done.\n\n"
+               f"{summary}\n\n"
+               "Reply with the next instruction, or 'ok' to leave the "
+               "session idle.")
+
+    timeout = cfg["reply_timeout"]
+    if timeout > _MAX_WAIT:
+        phonelib.log_error(f"reply_timeout {timeout} clamped to "
+                           f"{_MAX_WAIT}s (hooks.json kills the hook at 570s)")
+        timeout = _MAX_WAIT
+
+    # no buttons: free text is the expected answer here
+    reply = phonelib.ask(sid, message, options=None, timeout=timeout, cfg=cfg)
+    if reply is None:
+        return  # timeout or soft failure: session idles
+
+    norm = reply.strip()
+    if norm.lower() in _ACK:
+        return  # acknowledged; nothing more to do
+
+    # the reply IS the next prompt, so keep it verbatim; the 4000-char cap
+    # is purely defensive against a pathological message
+    print(json.dumps({"decision": "block",
+                      "reason": "The user replied from their phone with the "
+                                f"next instruction: {norm[:4000]}"}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # ANY failure: stay silent, allow the stop
+        try:
+            from lib import phonelib
+            phonelib.log_error(f"stop hook: {e}")
+        except Exception:
+            pass
+    sys.exit(0)

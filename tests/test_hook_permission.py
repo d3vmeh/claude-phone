@@ -1,12 +1,8 @@
-import json, os, subprocess, sys
+import json, os
 
-from pathlib import Path
-
+from tests.hook_util import REPO, HookSubprocessTestCase
 from tests.util import PhonelibTestCase
 from lib import phonelib
-
-REPO = Path(__file__).resolve().parent.parent
-HOOK = REPO / "hooks" / "permission_request.py"
 
 
 def payload(command="echo hi", tool="Bash", sid="sess1", **extra):
@@ -17,41 +13,11 @@ def payload(command="echo hi", tool="Bash", sid="sess1", **extra):
     return json.dumps(data).encode()
 
 
-class HookPermissionTestCase(PhonelibTestCase):
-    """Runs the hook as a real subprocess, exactly as Claude Code does.
+class HookPermissionTestCase(HookSubprocessTestCase):
+    HOOK = REPO / "hooks" / "permission_request.py"
 
-    CLAUDE_PHONE_FAKE makes phonelib.ask() return a scripted reply and
-    record the question to data_dir()/fake_asks.jsonl instead of touching
-    Telegram, so these tests are hermetic."""
-
-    def run_hook(self, stdin=None, reply=None, fake=True, extra_env=None):
-        env = dict(os.environ)
-        env.pop("CLAUDE_PLUGIN_OPTION_BOT_TOKEN", None)
-        env["CLAUDE_PLUGIN_DATA"] = self._tmp.name
-        env.pop("CLAUDE_PHONE_FAKE", None)
-        env.pop("CLAUDE_PHONE_FAKE_REPLY", None)
-        if fake:
-            env["CLAUDE_PHONE_FAKE"] = "1"
-        if reply is not None:
-            env["CLAUDE_PHONE_FAKE_REPLY"] = reply
-        if extra_env:
-            env.update(extra_env)
-        return subprocess.run(
-            [sys.executable, str(HOOK)],
-            input=stdin if stdin is not None else payload(),
-            capture_output=True, timeout=30, cwd=str(REPO), env=env)
-
-    def enable(self, sid="sess1", **cfg_extra):
-        cfg = {"bot_token": "TOK", "chat_id": 42}
-        cfg.update(cfg_extra)
-        phonelib.save_config(cfg)
-        phonelib.set_enabled(sid, True)
-
-    def asks(self):
-        f = phonelib.data_dir() / "fake_asks.jsonl"
-        if not f.exists():
-            return []
-        return [json.loads(l) for l in f.read_text().splitlines() if l]
+    def default_stdin(self):
+        return payload()
 
     def decision(self, proc):
         self.assertEqual(proc.returncode, 0, proc.stderr.decode())
@@ -59,10 +25,6 @@ class HookPermissionTestCase(PhonelibTestCase):
         hso = out["hookSpecificOutput"]
         self.assertEqual(hso["hookEventName"], "PermissionRequest")
         return hso["decision"]["behavior"]
-
-    def assert_silent(self, proc):
-        self.assertEqual(proc.returncode, 0, proc.stderr.decode())
-        self.assertEqual(proc.stdout, b"")
 
 
 class TestFastPaths(HookPermissionTestCase):
