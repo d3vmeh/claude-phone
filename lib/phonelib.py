@@ -747,6 +747,21 @@ def ask(session_id, text, options=None, timeout=None, cfg=None, tg=None):
     offered; the reply is the chosen option's label. Returns the reply text,
     or None on timeout or any failure. Never raises.
     """
+    # Test seam: hook scripts run as SUBPROCESSES in tests, where monkey-
+    # patching cannot reach. With CLAUDE_PHONE_FAKE set, record the question
+    # to data_dir()/fake_asks.jsonl (so tests can assert what was asked) and
+    # return the scripted CLAUDE_PHONE_FAKE_REPLY without any network or
+    # pending-registry work. "__timeout__" (the default) simulates no answer.
+    # Unset in real use, so production behavior is untouched.
+    if os.environ.get("CLAUDE_PHONE_FAKE"):
+        try:
+            with open(data_dir() / "fake_asks.jsonl", "a") as f:
+                f.write(json.dumps({"session": session_id, "text": text,
+                                    "options": options}) + "\n")
+        except Exception:  # seam sits outside the try below; keep never-raises
+            pass
+        r = os.environ.get("CLAUDE_PHONE_FAKE_REPLY", "__timeout__")
+        return None if r == "__timeout__" else r
     try:
         cfg = load_config() if cfg is None else cfg
         tg = tg or Telegram(cfg["bot_token"])
