@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""PreToolUse hook (matcher: AskUserQuestion): when phone mode is on,
+deny the terminal-rendered AskUserQuestion and tell Claude to use the
+mcp__phone__ask_on_phone tool instead — the user is away from the keyboard,
+so a terminal prompt would just hang.
+
+This hook does NO Telegram traffic ever: it must return instantly.
+active() is pure file checks, which is fine. When the mode is off (or
+paused — the phone is unavailable, so a terminal question is then correct)
+it stays silent.
+
+Contract with Claude Code:
+- JSON payload on stdin (session_id, cwd, tool_name, tool_input, ...).
+- Printing {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+  "permissionDecision": "deny", "permissionDecisionReason": ...}} blocks
+  the tool call and feeds the reason back to Claude.
+- Exit 0 with NO output = no opinion.
+
+Fail-open everywhere: a crashing hook can break the user's session, so any
+problem at all means exit 0 silently.
+"""
+import json, sys
+from pathlib import Path
+
+# The hook is run as `python3 <script>` from an arbitrary cwd; make the
+# plugin root importable regardless.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+_REASON = ("Phone mode is on for this session - the user is away from the "
+           "terminal. Ask this question via the mcp__phone__ask_on_phone "
+           "tool instead of AskUserQuestion (pass the question text and an "
+           "options array).")
+
+
+def main():
+    from lib import phonelib
+
+    try:
+        # decode explicitly: sys.stdin's locale encoding (e.g. LANG=C ->
+        # ASCII) must not crash the hook on a non-ASCII payload
+        data = json.loads(sys.stdin.buffer.read()
+                          .decode("utf-8", errors="replace"))
+    except ValueError:
+        return  # malformed/empty stdin: no opinion
+    if not isinstance(data, dict):
+        return
+
+    sid = data.get("session_id", "")
+    cfg = phonelib.load_config()
+    if not phonelib.active(sid, cfg):
+        return  # mode off/paused: the terminal question is the right call
+
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": _REASON}}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # ANY failure: stay silent, keep the native flow
+        try:
+            from lib import phonelib
+            phonelib.log_error(f"pre_ask_user_question hook: {e}")
+        except Exception:
+            pass
+    sys.exit(0)
