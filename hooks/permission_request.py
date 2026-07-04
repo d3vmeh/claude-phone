@@ -21,11 +21,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 _ALLOW = {"allow", "yes", "y", "approve", "ok"}
 _DENY = {"deny", "no", "n", "reject", "block"}
 
-# hooks.json wires 570s for this hook; stay under it. Claude Code SIGKILLs
-# the subprocess at that limit, which would orphan the phone question and
-# leave the terminal prompt unanswered, so our wait must always end first.
+# hooks.json wires WIRED_TIMEOUT seconds for this hook; stay under it.
+# Claude Code SIGKILLs the subprocess at that limit, which would orphan the
+# phone question and leave the terminal prompt unanswered, so our wait must
+# always end first. tests/test_packaging.py asserts hooks.json matches.
+WIRED_TIMEOUT = 570
 HOOK_TIMEOUT_MARGIN = 30
-_MAX_WAIT = 570 - HOOK_TIMEOUT_MARGIN  # 540s
+_MAX_WAIT = WIRED_TIMEOUT - HOOK_TIMEOUT_MARGIN  # 540s
 
 
 def summarize_tool_input(tool_name, tool_input):
@@ -81,7 +83,8 @@ def main():
     timeout = cfg["permission_timeout"]
     if timeout > _MAX_WAIT:
         phonelib.log_error(f"permission_timeout {timeout} clamped to "
-                           f"{_MAX_WAIT}s (hooks.json kills the hook at 570s)")
+                           f"{_MAX_WAIT}s (hooks.json kills the hook at "
+                           f"{WIRED_TIMEOUT}s)")
         timeout = _MAX_WAIT
 
     message = (f"\U0001f510 {phonelib.project_tag(data.get('cwd'))} "

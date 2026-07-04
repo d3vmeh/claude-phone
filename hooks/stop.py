@@ -20,11 +20,13 @@ from pathlib import Path
 # plugin root importable regardless.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-# hooks.json wires 570s for this hook; stay under it. Claude Code SIGKILLs
-# the subprocess at that limit, which would orphan the phone question and
-# leave the stop hanging, so our wait must always end first.
+# hooks.json wires WIRED_TIMEOUT seconds for this hook; stay under it.
+# Claude Code SIGKILLs the subprocess at that limit, which would orphan the
+# phone question and leave the stop hanging, so our wait must always end
+# first. tests/test_packaging.py asserts hooks.json matches.
+WIRED_TIMEOUT = 570
 HOOK_TIMEOUT_MARGIN = 30
-_MAX_WAIT = 570 - HOOK_TIMEOUT_MARGIN  # 540s
+_MAX_WAIT = WIRED_TIMEOUT - HOOK_TIMEOUT_MARGIN  # 540s
 
 # replies meaning "nothing more to do": let the session go idle. Matched
 # after normalization (see is_ack) because mobile keyboards auto-capitalize
@@ -89,7 +91,8 @@ def main():
     timeout = cfg["reply_timeout"]
     if timeout > _MAX_WAIT:
         phonelib.log_error(f"reply_timeout {timeout} clamped to "
-                           f"{_MAX_WAIT}s (hooks.json kills the hook at 570s)")
+                           f"{_MAX_WAIT}s (hooks.json kills the hook at "
+                           f"{WIRED_TIMEOUT}s)")
         timeout = _MAX_WAIT
 
     # no buttons: free text is the expected answer here

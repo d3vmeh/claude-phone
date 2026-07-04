@@ -28,8 +28,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 _REASON = ("Phone mode is on for this session - the user is away from the "
            "terminal. Ask this question via the mcp__phone__ask_on_phone "
-           "tool instead of AskUserQuestion (pass the question text and an "
-           "options array).")
+           "tool instead of AskUserQuestion (pass the question text, and an "
+           "options array when discrete choices exist; free-text replies are "
+           "always accepted; send one ask_on_phone call per question).")
 
 
 def main():
