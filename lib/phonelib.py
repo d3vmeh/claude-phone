@@ -9,8 +9,33 @@ _DEFAULTS = {"bot_token": None, "chat_id": None,
 def data_dir():
     d = os.environ.get("CLAUDE_PLUGIN_DATA")
     p = Path(d) if d else Path.home() / ".claude" / "plugins" / "data" / "claude-phone"
-    p.mkdir(parents=True, exist_ok=True)
+    if not p.exists():
+        try:
+            p.mkdir(parents=True, exist_ok=True)
+            os.chmod(p, 0o700)
+        except OSError:
+            pass
     return p
+
+def _atomic_write(path, text, mode=None):
+    """Write text to path atomically via a same-dir temp file + os.replace.
+
+    If mode is given, the temp file is created with those permissions so the
+    final file never exists with looser ones.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                 mode if mode is not None else 0o666)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 def log_error(msg):
     try:
@@ -33,17 +58,21 @@ def load_config():
     return cfg
 
 def save_config(cfg):
-    f = data_dir() / "config.json"
-    f.write_text(json.dumps(cfg, indent=2))
-    os.chmod(f, 0o600)
+    try:
+        _atomic_write(data_dir() / "config.json", json.dumps(cfg, indent=2), 0o600)
+    except OSError:
+        log_error("save_config failed; config not persisted")
 
 def _session_file(session_id):
     d = data_dir() / "sessions"
-    d.mkdir(exist_ok=True)
+    try:
+        d.mkdir(exist_ok=True)
+    except OSError:
+        pass
     if session_id is None:
         return d / "_global.json"
     safe = "".join(c for c in str(session_id) if c.isalnum() or c in "-_") or "unknown"
-    return d / f"{safe}.json"
+    return d / f"sess-{safe}.json"
 
 def is_enabled(session_id):
     for f in (_session_file(session_id), _session_file(None)):
@@ -55,20 +84,27 @@ def is_enabled(session_id):
     return False
 
 def set_enabled(session_id, on):
-    _session_file(session_id).write_text(json.dumps({"enabled": bool(on), "ts": time.time()}))
+    try:
+        _atomic_write(_session_file(session_id),
+                      json.dumps({"enabled": bool(on), "ts": time.time()}))
+    except OSError:
+        log_error("set_enabled failed; state not persisted")
 
 def is_paused():
     return (data_dir() / "paused").exists()
 
 def set_paused(on):
     p = data_dir() / "paused"
-    if on:
-        p.write_text("1")
-    elif p.exists():
-        p.unlink()
+    try:
+        if on:
+            p.write_text("1")
+        elif p.exists():
+            p.unlink()
+    except OSError:
+        log_error("set_paused failed; state not persisted")
 
 def configured(cfg=None):
-    cfg = cfg or load_config()
+    cfg = load_config() if cfg is None else cfg
     return bool(cfg.get("bot_token") and cfg.get("chat_id"))
 
 def active(session_id, cfg=None):
