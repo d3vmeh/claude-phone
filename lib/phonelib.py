@@ -113,7 +113,16 @@ def active(session_id, cfg=None):
     return is_enabled(session_id) and not is_paused() and configured(cfg)
 
 class TelegramError(RuntimeError):
-    pass
+    """Raised for any Telegram API failure.
+
+    code: HTTP status of the failed request, or None.
+    retry_after: seconds to wait before retrying (from a 429 response's
+        parameters.retry_after), or None.
+    """
+    def __init__(self, message, code=None, retry_after=None):
+        super().__init__(message)
+        self.code = code
+        self.retry_after = retry_after
 
 class Telegram:
     """Minimal Telegram Bot API client with an injectable transport.
@@ -136,19 +145,45 @@ class Telegram:
             data=urllib.parse.urlencode(payload).encode())
         try:
             with self._urlopen(req, timeout=_http_timeout) as resp:
-                out = json.loads(resp.read().decode())
+                raw = resp.read()
+        except urllib.error.HTTPError as e:
+            # Telegram sends most logical errors as non-2xx responses whose
+            # body still carries description/error_code/parameters. Recover
+            # it, but never embed the error's str (it can contain the URL,
+            # hence the token).
+            try:
+                body = e.read()
+            except (OSError, AttributeError):
+                body = b""
+            try:
+                out = json.loads(body.decode())
+            except (ValueError, UnicodeDecodeError):
+                out = None
+            if isinstance(out, dict):
+                ra = (out.get("parameters") or {}).get("retry_after")
+                raise TelegramError(f"{method}: {out.get('description', out)}",
+                                    code=e.code,
+                                    retry_after=int(ra) if ra is not None else None
+                                    ) from None
+            raise TelegramError(f"{method}: {type(e).__name__}: {e.reason}",
+                                code=e.code) from None
         except urllib.error.URLError as e:
-            # Never embed the full error (it can contain the URL, hence the
-            # token) -- report only the error class and its reason/code.
+            # Same token-safety rule: report only the class and its reason.
             detail = getattr(e, "reason", None)
             if detail is None:
                 detail = getattr(e, "code", "?")
             raise TelegramError(f"{method}: {type(e).__name__}: {detail}") from None
+        try:
+            out = json.loads(raw.decode())
+        except (ValueError, UnicodeDecodeError):
+            raise TelegramError(f"{method}: invalid response body") from None
         if not out.get("ok"):
             raise TelegramError(f"{method}: {out.get('description', out)}")
         return out["result"]
 
     def send_message(self, chat_id, text, buttons=None):
+        if chat_id is None:
+            raise TelegramError("sendMessage: chat_id not configured")
         kb = None
         if buttons:
             kb = {"inline_keyboard":
@@ -161,4 +196,6 @@ class Telegram:
                          offset=str(offset), timeout=str(timeout))
 
     def answer_callback(self, callback_query_id):
+        if callback_query_id is None:
+            raise TelegramError("answerCallbackQuery: callback_query_id missing")
         return self.call("answerCallbackQuery", callback_query_id=callback_query_id)

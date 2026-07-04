@@ -33,10 +33,13 @@ class TestTelegram(PhonelibTestCase):
         import io, json
         class ErrUrlopen(FakeUrlopen):
             def __call__(self, req, timeout=None):
+                super().__call__(req, timeout=timeout)  # keep the recording contract
                 return io.BytesIO(json.dumps({"ok": False, "description": "bad"}).encode())
-        tg = phonelib.Telegram("TOK", urlopen=ErrUrlopen())
+        fake = ErrUrlopen()
+        tg = phonelib.Telegram("TOK", urlopen=fake)
         with self.assertRaises(phonelib.TelegramError):
             tg.send_message(1, "x")
+        self.assertEqual(fake.calls[0][0], "sendMessage")
 
     def test_message_text_truncated_to_4000(self):
         self.fake.script["sendMessage"] = [{"message_id": 1}]
@@ -59,3 +62,68 @@ class TestTelegram(PhonelibTestCase):
             tg.send_message(1, "x")
         self.assertNotIn("TOK", str(cm.exception))
         self.assertIn("sendMessage", str(cm.exception))
+
+    @staticmethod
+    def _http_error(method, code, msg, body):
+        import io, urllib.error
+        return urllib.error.HTTPError(
+            url=f"https://api.telegram.org/botTOK/{method}", code=code,
+            msg=msg, hdrs=None, fp=io.BytesIO(body))
+
+    def test_http_429_exposes_code_and_retry_after(self):
+        import json
+        body = json.dumps({"ok": False, "error_code": 429,
+                           "description": "Too Many Requests: retry after 30",
+                           "parameters": {"retry_after": 30}}).encode()
+        self.fake.script["sendMessage"] = [
+            self._http_error("sendMessage", 429, "Too Many Requests", body)]
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            self.tg.send_message(1, "x")
+        self.assertEqual(cm.exception.code, 429)
+        self.assertEqual(cm.exception.retry_after, 30)
+        self.assertNotIn("TOK", str(cm.exception))
+
+    def test_http_409_conflict_description_recovered(self):
+        import json
+        body = json.dumps({"ok": False, "error_code": 409,
+                           "description": "Conflict: terminated by other getUpdates request"}).encode()
+        self.fake.script["getUpdates"] = [
+            self._http_error("getUpdates", 409, "Conflict", body)]
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            self.tg.get_updates(offset=0)
+        self.assertEqual(cm.exception.code, 409)
+        self.assertIsNone(cm.exception.retry_after)
+        self.assertIn("terminated by other getUpdates request", str(cm.exception))
+        self.assertNotIn("TOK", str(cm.exception))
+
+    def test_http_error_with_non_json_body_is_generic(self):
+        self.fake.script["sendMessage"] = [
+            self._http_error("sendMessage", 502, "Bad Gateway", b"<html>bad gateway</html>")]
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            self.tg.send_message(1, "x")
+        self.assertEqual(cm.exception.code, 502)
+        self.assertIn("sendMessage", str(cm.exception))
+        self.assertNotIn("TOK", str(cm.exception))
+
+    def test_non_json_200_body_raises_telegram_error(self):
+        import io
+        class HtmlUrlopen(FakeUrlopen):
+            def __call__(self, req, timeout=None):
+                super().__call__(req, timeout=timeout)
+                return io.BytesIO(b"<html>oops</html>")
+        tg = phonelib.Telegram("TOK", urlopen=HtmlUrlopen())
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            tg.send_message(1, "x")
+        self.assertIn("invalid response body", str(cm.exception))
+        self.assertNotIn("TOK", str(cm.exception))
+
+    def test_send_message_emoji_round_trip(self):
+        self.fake.script["sendMessage"] = [{"message_id": 3}]
+        self.tg.send_message(5, "ping 📳 café")
+        self.assertEqual(self.fake.calls[0][1]["text"], "ping 📳 café")
+
+    def test_send_message_without_chat_id_raises_before_wire(self):
+        with self.assertRaises(phonelib.TelegramError) as cm:
+            self.tg.send_message(None, "x")
+        self.assertIn("chat_id", str(cm.exception))
+        self.assertEqual(self.fake.calls, [])
