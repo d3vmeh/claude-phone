@@ -8,7 +8,8 @@ that contract:
   0  success
   1  not configured / setup instructions printed
   2  could not persist config (token or pairing)
-  3  pairing wait timed out (setup)
+  3  pairing failed (setup): wait timed out, or Telegram rejected the poll
+     (e.g. 401 from a bad token — stdout says which)
 
 Parity note: hooks run with CLAUDE_PLUGIN_DATA set by Claude Code, while
 this script may run via the Bash tool where it could be unset — different
@@ -87,6 +88,18 @@ def cmd_off(args):
     return 0
 
 
+def _token_source(cfg):
+    """Where the effective bot token comes from — never the token itself.
+    The plugin userConfig env var overrides config.json inside load_config,
+    so a stale config.json token can silently lose; naming the winner here
+    makes that diagnosable from /phone status."""
+    if os.environ.get("CLAUDE_PLUGIN_OPTION_BOT_TOKEN"):
+        return "from plugin userConfig (env)"
+    if cfg.get("bot_token"):
+        return "from config.json"
+    return "missing"
+
+
 def cmd_status(args):
     sid = _resolve_session(args)
     cfg = phonelib.load_config()
@@ -96,6 +109,7 @@ def cmd_status(args):
               "chat paired" if has_chat else "chat not paired")
     print(f"configured: {'yes' if has_token and has_chat else 'no'} "
           f"({', '.join(detail)})")
+    print(f"token: {_token_source(cfg)}")
     if sid is not None:
         print(f"enabled (session {sid}): "
               f"{'yes' if phonelib.is_enabled(sid) else 'no'}")
@@ -144,9 +158,17 @@ def cmd_setup(args):
     print(f"Send this code to your bot on Telegram within 60s: {code}")
     sys.stdout.flush()  # the user must see the code BEFORE the wait
     tg = phonelib.Telegram(cfg["bot_token"])
-    r = phonelib.capture_first_chat(tg, 60, cfg, expected_text=code)
+    errors = []  # collector: distinguishes an API rejection from a timeout
+    r = phonelib.capture_first_chat(tg, 60, cfg, expected_text=code,
+                                    on_error=errors.append)
     if not r:
-        print("No message received — run /phone setup again when ready.")
+        if errors:
+            # e.g. 401 Unauthorized from a mistyped/revoked token; the
+            # message is already token-redacted by phonelib
+            print(f"Telegram rejected the request ({errors[-1]}) — check "
+                  "the token with @BotFather")
+        else:
+            print("No message received — run /phone setup again when ready.")
         return 3
     chat_id, first_name = r
     cfg["chat_id"] = chat_id

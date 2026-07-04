@@ -179,6 +179,26 @@ class StatusTest(CtlTestCase):
         p = self.run_ctl("status")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
+    def test_status_token_source_config_json(self):
+        self.seed_config()  # bot_token in config.json only
+        p = self.run_ctl("status")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("token: from config.json", p.stdout)
+        self.assertNotIn("TOK", p.stdout)  # never the token itself
+
+    def test_status_token_source_plugin_userconfig_env(self):
+        self.seed_config()  # config.json token present but env must win
+        p = self.run_ctl("status", env_extra={
+            "CLAUDE_PLUGIN_OPTION_BOT_TOKEN": "ENVSECRET"})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("token: from plugin userConfig (env)", p.stdout)
+        self.assertNotIn("ENVSECRET", p.stdout)
+
+    def test_status_token_source_missing(self):
+        p = self.run_ctl("status")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("token: missing", p.stdout)
+
 
 class SetupTest(CtlTestCase):
     def test_setup_token_with_existing_pairing(self):
@@ -364,7 +384,8 @@ class SetupPairingCodeTest(PhonelibTestCase):
         self.addCleanup(os.environ.pop, "CLAUDE_PHONE_FAKE", None)
         seen = {}
 
-        def fake_capture(tg, timeout=60, cfg=None, expected_text=None):
+        def fake_capture(tg, timeout=60, cfg=None, expected_text=None,
+                         on_error=None):
             seen["expected_text"] = expected_text
             return (77, "Ana")
         orig = phonelib.capture_first_chat
@@ -383,6 +404,64 @@ class SetupPairingCodeTest(PhonelibTestCase):
         self.assertIn("Ana", out)
         self.assertIn("unpair", out)      # escape hatch advertised
         self.assertEqual(phonelib.load_config()["chat_id"], 77)
+
+
+class SetupRejectionTest(PhonelibTestCase):
+    """A Telegram rejection (401 bad token) during the pairing wait must be
+    reported as such — not disguised as 'no message received'."""
+
+    def test_setup_401_prints_rejected_and_exits_3_without_token(self):
+        import urllib.request
+        from scripts import phone_ctl
+        phonelib.save_config({"bot_token": "SECRETTOK9X"})
+        body = json.dumps({"ok": False, "error_code": 401,
+                           "description": "Unauthorized"}).encode()
+        err = urllib.error.HTTPError(
+            "https://api.telegram.org/botSECRETTOK9X/getUpdates", 401,
+            "Unauthorized", None, io.BytesIO(body))
+        self.addCleanup(err.close)
+        fake = FakeUrlopen()
+        fake.script["getUpdates"] = [err]
+        orig = urllib.request.urlopen
+        urllib.request.urlopen = fake
+        self.addCleanup(setattr, urllib.request, "urlopen", orig)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = phone_ctl.cmd_setup(
+                argparse.Namespace(token=None, session=None))
+        out = buf.getvalue()
+        self.assertEqual(rc, 3, out)
+        self.assertIn("rejected", out)
+        self.assertIn("Unauthorized", out)
+        self.assertIn("@BotFather", out)
+        self.assertNotIn("SECRETTOK9X", out)  # token never printed
+
+    def test_setup_plain_timeout_still_says_no_message(self):
+        import urllib.request
+        from scripts import phone_ctl
+        phonelib.save_config({"bot_token": "SECRETTOK9X"})
+        fake = FakeUrlopen()  # getUpdates unscripted -> [] until timeout
+        orig_urlopen = urllib.request.urlopen
+        urllib.request.urlopen = fake
+        self.addCleanup(setattr, urllib.request, "urlopen", orig_urlopen)
+        # shrink the 60s wait: monkeypatch capture_first_chat's timeout via
+        # a wrapper (the signature is part of the setup contract)
+        orig_cap = phonelib.capture_first_chat
+
+        def quick(tg, timeout=60, cfg=None, expected_text=None,
+                  on_error=None):
+            return orig_cap(tg, 0.3, cfg, expected_text=expected_text,
+                            on_error=on_error)
+        phonelib.capture_first_chat = quick
+        self.addCleanup(setattr, phonelib, "capture_first_chat", orig_cap)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = phone_ctl.cmd_setup(
+                argparse.Namespace(token=None, session=None))
+        out = buf.getvalue()
+        self.assertEqual(rc, 3, out)
+        self.assertIn("No message received", out)
+        self.assertNotIn("rejected", out)
 
 
 class UnpairTest(CtlTestCase):

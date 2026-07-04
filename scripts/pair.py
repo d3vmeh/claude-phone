@@ -13,7 +13,8 @@ Exit codes (part of the orchestration contract):
   1  no bot token configured
   2  pairing captured but could not be persisted — or argparse usage error
      (e.g. --code missing while unpaired; argparse's own exit code is 2)
-  3  no matching pairing message arrived within the timeout
+  3  no matching pairing message arrived within the timeout, or Telegram
+     rejected the poll (e.g. 401 from a bad token — stdout says which)
 
 The bot token is NEVER printed. Same fail-open/logging discipline as
 scripts/phone_ctl.py: failures land in error.log via phonelib, and the
@@ -48,9 +49,17 @@ def pair(code, timeout, cfg, tg):
     injected Telegram transport; main() owns the config-state checks.
     """
     code = str(code).strip().upper()
-    r = phonelib.capture_first_chat(tg, timeout, cfg, expected_text=code)
+    errors = []  # collector: distinguishes an API rejection from a timeout
+    r = phonelib.capture_first_chat(tg, timeout, cfg, expected_text=code,
+                                    on_error=errors.append)
     if not r:
-        print("no matching pairing message received")
+        if errors:
+            # e.g. 401 Unauthorized from a mistyped/revoked token; the
+            # message is already token-redacted by phonelib
+            print(f"Telegram rejected the request ({errors[-1]}) — check "
+                  "the token with @BotFather")
+        else:
+            print("no matching pairing message received")
         return 3
     chat_id, first_name = r
     cfg["chat_id"] = chat_id

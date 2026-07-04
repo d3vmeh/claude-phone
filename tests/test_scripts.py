@@ -147,6 +147,21 @@ class PairCoreTest(PhonelibTestCase):
         self.assertIsNone(phonelib.load_config()["chat_id"])
         self.assertFalse([1 for m, _p in fake.calls if m == "sendMessage"])
 
+    def test_401_rejection_prints_rejected_exits_3_without_token(self):
+        body = json.dumps({"ok": False, "error_code": 401,
+                           "description": "Unauthorized"}).encode()
+        err = urllib.error.HTTPError(
+            "https://api.telegram.org/botTOK/getUpdates", 401,
+            "Unauthorized", None, io.BytesIO(body))
+        self.addCleanup(err.close)
+        rc, out, _fake = self._run([err])
+        self.assertEqual(rc, 3, out)
+        self.assertIn("rejected", out)
+        self.assertIn("Unauthorized", out)
+        self.assertIn("@BotFather", out)
+        self.assertNotIn("TOK", out)  # token never printed
+        self.assertIsNone(phonelib.load_config()["chat_id"])
+
     def test_save_failure_exits_2(self):
         orig = phonelib.save_config
         self.addCleanup(setattr, phonelib, "save_config", orig)

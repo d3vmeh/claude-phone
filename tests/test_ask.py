@@ -211,6 +211,27 @@ class TestLastAssistantText(PhonelibTestCase):
         ])
         self.assertEqual(phonelib.last_assistant_text(p), "final answer")
 
+    def test_plain_string_content_is_treated_as_the_text(self):
+        # some transcript modes store message.content as a plain string
+        # rather than a block list; it must count as the assistant text
+        p = self.transcript([
+            json.dumps({"type": "assistant",
+                        "message": {"content": [{"type": "text",
+                                                 "text": "older"}]}}),
+            json.dumps({"type": "assistant",
+                        "message": {"content": "string mode summary"}}),
+        ])
+        self.assertEqual(phonelib.last_assistant_text(p),
+                         "string mode summary")
+
+    def test_empty_string_content_does_not_clobber_previous(self):
+        p = self.transcript([
+            json.dumps({"type": "assistant",
+                        "message": {"content": "real"}}),
+            json.dumps({"type": "assistant", "message": {"content": ""}}),
+        ])
+        self.assertEqual(phonelib.last_assistant_text(p), "real")
+
     def test_max_chars_truncation(self):
         p = self.transcript([
             json.dumps({"type": "assistant",

@@ -591,9 +591,9 @@ def _prune_pending(files, horizon, now):
 def prune_stale(cfg):
     """Drop pending requests past their own expiry (plus 60s grace) — or,
     for pendings without one, older than 2x reply_timeout — plus orphaned
-    inbox files older than 2x reply_timeout and session flags older than 7
-    days (never the global flag). Poisoned state files are removed
-    everywhere."""
+    inbox files older than 2x reply_timeout, session flags older than 7
+    days (never the global flag), and alert-gate stamps (alerts/last_*)
+    older than 7 days. Poisoned state files are removed everywhere."""
     now = time.time()
     horizon = 2 * cfg.get("reply_timeout", _DEFAULTS["reply_timeout"])
     _prune_pending(_pending_dir().glob("*.json"), horizon, now)
@@ -609,6 +609,17 @@ def prune_stale(cfg):
                 f.unlink()
         except OSError:
             pass
+    # alert-gate stamps accumulate one file per session forever otherwise;
+    # a stamp untouched for 7 days belongs to a dead session (mtime is
+    # refreshed on every alert, so live sessions are never swept)
+    alerts = data_dir() / "alerts"
+    if alerts.is_dir():
+        for f in alerts.glob("last_*"):
+            try:
+                if now - f.stat().st_mtime > 7 * 86400:
+                    f.unlink()
+            except OSError:
+                pass
     # stray atomic-write temps: a crash between open and replace leaves a
     # .<name>.<pid>.tmp behind; sweep anything older than an hour
     for d in (data_dir(), _pending_dir(), _inbox_dir(), data_dir() / "sessions"):
@@ -763,10 +774,14 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None, cleanup=True):
         return take_inbox()
     return None
 
-def capture_first_chat(tg, timeout=60, cfg=None, expected_text=None):
+def capture_first_chat(tg, timeout=60, cfg=None, expected_text=None,
+                       on_error=None):
     """Pairing primitive: wait for a message pairing this bot to a chat and
     return (chat_id, first_name) — or None on timeout or TelegramError
-    (logged). first_name is "" when Telegram omits it.
+    (logged; additionally reported to `on_error`, when given, with the
+    redacted error message so interactive callers can distinguish "Telegram
+    rejected the request" — e.g. a 401 from a bad token — from a plain
+    timeout). first_name is "" when Telegram omits it.
 
     Listening to ANY chat is unavoidable — this IS the pairing step, before
     a trusted chat_id exists — but "any chat" must not mean "anyone wins":
@@ -830,6 +845,12 @@ def capture_first_chat(tg, timeout=60, cfg=None, expected_text=None):
                         offset + 1, timeout=min(10, max(1, int(remaining))))
                 except TelegramError as e:
                     log_error(f"capture_first_chat: {e}")
+                    if on_error is not None:
+                        try:
+                            # str(e) is already token-redacted by Telegram
+                            on_error(str(e))
+                        except Exception:
+                            pass  # a broken collector must not mask the None
                     return None
                 found = None
                 for u in updates:
@@ -1099,6 +1120,12 @@ def last_assistant_text(transcript_path, max_chars=800):
                 if not isinstance(message, dict):
                     continue
                 content = message.get("content")
+                # some transcript modes store content as a plain string
+                # rather than a block list; treat it as the text directly
+                if isinstance(content, str):
+                    if content:
+                        result = content
+                    continue
                 if not isinstance(content, list):
                     continue
                 # empty text blocks (streamed alongside tool_use) must not

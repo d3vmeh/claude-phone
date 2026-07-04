@@ -14,7 +14,8 @@ their phone:
    options). Free-text replies are always accepted, so open-ended questions work
    without options. Do NOT use AskUserQuestion - it renders in the terminal the
    user cannot see (a hook will remind you if you forget). Send one ask_on_phone
-   call per question.
+   call per question. (The full tool name may carry a plugin namespace prefix;
+   find it via tool search if the short name misses.)
 2. **Keep it phone-sized:** one screen of text; lead with the decision, not the
    backstory. Batch related decisions into one question when natural.
 3. **Free-text answers are authoritative:** treat the reply text as the user's

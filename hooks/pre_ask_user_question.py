@@ -46,7 +46,9 @@ _REASON = ("Phone mode is on for this session - the user is away from the "
            "terminal. Ask this question via the mcp__phone__ask_on_phone "
            "tool instead of AskUserQuestion (pass the question text, and an "
            "options array when discrete choices exist; free-text replies are "
-           "always accepted; send one ask_on_phone call per question).")
+           "always accepted; send one ask_on_phone call per question; the "
+           "full tool name may carry a plugin namespace prefix - find it "
+           "via tool search if the short name misses).")
 
 
 def main():

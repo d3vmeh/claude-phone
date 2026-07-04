@@ -632,6 +632,18 @@ class TestPruneStale(BrokerTestCase):
         self.assertTrue(self.pending_exists(rid_fresh))
         self.assertFalse(self.pending_exists(rid_old))
 
+    def test_prunes_stale_alert_stamps_keeps_fresh_ones(self):
+        # alert-gate stamps otherwise accumulate one file per session
+        # forever; anything untouched for 7 days belongs to a dead session
+        self.assertTrue(phonelib.alert_gate("dead", 120))
+        self.assertTrue(phonelib.alert_gate("live", 120))
+        alerts = phonelib.data_dir() / "alerts"
+        old = time.time() - 8 * 86400
+        os.utime(alerts / "last_dead", (old, old))
+        phonelib.prune_stale(self.cfg)
+        self.assertFalse((alerts / "last_dead").exists())
+        self.assertTrue((alerts / "last_live").exists())
+
     def test_prunes_orphaned_inbox_files(self):
         inbox = phonelib.data_dir() / "inbox"
         inbox.mkdir(exist_ok=True)

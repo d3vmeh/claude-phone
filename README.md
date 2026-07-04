@@ -5,7 +5,7 @@ Forward permission prompts, questions, done-notices, and error alerts from Claud
 ## Requirements
 
 - Linux or macOS
-- `python3` on PATH (stdlib only — no pip installs)
+- Python 3.8+ as `python3` on PATH (stdlib only — no pip installs)
   - **macOS note:** run `python3 --version` once in Terminal before first use. On a fresh machine, macOS may pop a GUI prompt to install the Command Line Tools; if that prompt fires inside a hook instead, it can stall the hook for ~9.5 minutes.
 - A Telegram account
 
@@ -87,6 +87,8 @@ For your Mac (or any second machine), create a second bot — it takes 30 second
 
 - **First stop:** `/phone status` — it shows the config state and the tail of `error.log`.
 - **Nothing arrives on the phone:** run `/phone test`; check `~/.claude/plugins/data/claude-phone/error.log`.
+- **`ask_on_phone` tool not found by its short name:** under `--plugin-dir` installs the MCP tool's full name is namespaced (e.g. `mcp__plugin_claude-phone_phone__ask_on_phone`). Harmless — Claude resolves it via tool search.
+- **Hooks and `/phone` disagreeing about state:** hooks log their resolved data dir to `error.log` on first use; compare it with the `data dir:` line from `/phone status` (they must match).
 - **Replies are ignored:** look for `clock skew` or `409 conflict` lines in `error.log`. A 409 means something else is polling this token — a webhook you set on the bot, or another machine (see the one-token-per-machine warning above). Clock skew means your machine's clock is far enough off that replies look stale and are dropped for safety.
 - **Changed the bot token:** nothing to do — the getUpdates offset is validated against the token and resets automatically.
 - **Button taps do nothing:** the question probably timed out. Permission prompts wait 5 minutes by default, then fall back to the terminal prompt; a tap after that is answering a question that no longer exists.
@@ -100,6 +102,8 @@ For your Mac (or any second machine), create a second bot — it takes 30 second
 | `permission_timeout` | `300` | Seconds to wait for a permission reply before falling back to the terminal prompt |
 | `reply_timeout` | `480` | Seconds to wait for question/done-notice replies |
 | `error_alert_interval` | `120` | Minimum seconds between failure alerts per session |
+
+**Token precedence:** if the plugin's userConfig token is set (it reaches hook/MCP processes as `CLAUDE_PLUGIN_OPTION_BOT_TOKEN`), it overrides the `bot_token` in `config.json` — don't set both, or the config.json one silently loses. `/phone setup` writes `config.json` only; `/phone status` names which source is winning.
 
 ## Uninstall
 
