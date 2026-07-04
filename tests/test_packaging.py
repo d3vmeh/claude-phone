@@ -212,6 +212,38 @@ class StandaloneScriptsTest(unittest.TestCase):
                              f"{rel} must not be hook-wired")
 
 
+class ReadmeTest(unittest.TestCase):
+    """README/LICENSE must exist and keep the load-bearing user guidance:
+    the BotFather walkthrough, the pairing command, the two-machine token
+    caveat, the macOS python3 bootstrap note, and the never-auto-allow
+    security promise."""
+
+    def setUp(self):
+        self.readme = REPO / "README.md"
+        self.assertTrue(self.readme.is_file(), "README.md missing")
+        self.text = self.readme.read_text(encoding="utf-8")
+
+    def test_mentions_botfather(self):
+        self.assertIn("@BotFather", self.text)
+
+    def test_mentions_phone_setup(self):
+        self.assertIn("/phone setup", self.text)
+
+    def test_mentions_one_token_per_machine_caveat(self):
+        self.assertIn("one bot token per machine", self.text)
+
+    def test_mentions_macos_python3_bootstrap(self):
+        self.assertIn("python3 --version", self.text)
+
+    def test_promises_never_auto_allow(self):
+        self.assertIn("auto-allow", self.text.lower())
+
+    def test_license_exists_and_is_mit(self):
+        lic = REPO / "LICENSE"
+        self.assertTrue(lic.is_file(), "LICENSE missing")
+        self.assertIn("MIT", lic.read_text(encoding="utf-8"))
+
+
 class McpServerConfigTest(unittest.TestCase):
     def test_mcp_server_config_shape(self):
         plugin = load(PLUGIN_JSON)

@@ -1,6 +1,9 @@
 {
   "name": "claude-phone-marketplace",
   "owner": { "name": "Sumeet Mehra" },
+  "metadata": {
+    "description": "Single-plugin marketplace for claude-phone: Telegram bridge for Claude Code prompts and replies"
+  },
   "plugins": [
     {
       "name": "claude-phone",
