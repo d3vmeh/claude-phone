@@ -37,6 +37,14 @@ def _atomic_write(path, text, mode=0o600):
     permissions. Raises OSError to the caller on failure; the temp file is
     cleaned up on ANY exception (including KeyboardInterrupt) before it
     propagates.
+
+    CAVEAT: the temp name embeds only the PID, so two THREADS of one process
+    writing the SAME path concurrently could interleave via the stranded-temp
+    unlink+retry below (thread B unlinking thread A's live temp). Impossible
+    in this lib's current call graph (offset/offset.token writes are
+    flock-serialized; other paths are written by their owner only), but a
+    future multithreaded caller (e.g. an MCP server) must not write the same
+    path from concurrent threads.
     """
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -287,7 +295,9 @@ class Telegram:
 # request inbox files; everyone else just watches their own inbox file.
 
 _flock_warned = False  # one unexpected-flock-errno diagnostic per process
-_skew_warned = False   # one date-guard-drop diagnostic per process
+_skew_warned = False       # one date-guard-drop diagnostic per process
+_stale_cmd_warned = False  # one stale-command-drop diagnostic per process
+_conflict_warned = False   # one getUpdates-409-conflict diagnostic per process
 
 def _pending_dir():
     return _subdir("pending")
@@ -409,13 +419,21 @@ def route_update(update, cfg, tg):
         return
     cmd = text.strip().lower()
     if cmd.startswith("/"):
+        cmd = cmd.split()[0].split("@", 1)[0]  # "/pause@mybot now" -> "/pause"
         # Telegram redelivers up to 24h of backlog after an offset reset;
         # a stale command (and its confirmation) must not fire long after
         # it was sent — e.g. an ancient /pause silencing notifications now.
+        # A local clock >10min ahead makes EVERY command look stale, so
+        # leave one diagnostic per process instead of dropping silently.
         date = msg.get("date")
         if isinstance(date, (int, float)) and time.time() - date > 600:
+            global _stale_cmd_warned
+            if not _stale_cmd_warned:
+                _stale_cmd_warned = True
+                log_error(f"command dropped as stale (>600s old): {cmd} — "
+                          "redelivered backlog, or the local clock is more "
+                          "than 10 minutes ahead (clock skew)")
             return
-        cmd = cmd.split()[0].split("@", 1)[0]  # "/pause@mybot now" -> "/pause"
         if cmd in ("/pause", "/resume"):
             set_paused(cmd == "/pause")
             try:
@@ -646,6 +664,16 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
                         offset + 1, timeout=min(25, max(1, int(remaining))))
                 except TelegramError as e:
                     log_error(f"poll failed: {e}")
+                    if e.code == 409:
+                        # only one getUpdates consumer may exist per token;
+                        # this is a fixable setup problem, so say so once
+                        global _conflict_warned
+                        if not _conflict_warned:
+                            _conflict_warned = True
+                            log_error("getUpdates conflict (409): another "
+                                      "consumer is using this bot token — a "
+                                      "webhook or a second machine? See "
+                                      "README.")
                     if e.code in (401, 404):
                         # revoked or malformed token: every retry will fail
                         # identically, so give up instead of grinding the

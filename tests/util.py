@@ -9,7 +9,8 @@ class PhonelibTestCase(unittest.TestCase):
         os.environ.pop("CLAUDE_PLUGIN_OPTION_BOT_TOKEN", None)
         self.addCleanup(self._tmp.cleanup)
         # once-per-process diagnostics must not leak between tests
-        for flag in ("_flock_warned", "_skew_warned", "_config_warned"):
+        for flag in ("_flock_warned", "_skew_warned", "_config_warned",
+                     "_conflict_warned", "_stale_cmd_warned"):
             if hasattr(phonelib, flag):
                 setattr(phonelib, flag, False)
 

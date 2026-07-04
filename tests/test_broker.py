@@ -164,6 +164,18 @@ class TestRouting(BrokerTestCase):
         self.assertFalse(phonelib.is_paused())
         self.assertEqual(self.fake.calls, [])
 
+    def test_stale_command_drop_logged_once_per_process(self):
+        # a clock >10min ahead makes every command look stale; that must be
+        # diagnosable, but with one line per process, not one per command
+        for uid in (8, 9):
+            phonelib.route_update(
+                upd_message(uid, 100, "/pause", date=time.time() - 86000),
+                self.cfg, self.tg)
+        self.assertFalse(phonelib.is_paused())
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertEqual(log.count("command dropped"), 1)
+        self.assertIn("clock", log)
+
     def test_date_guard_drop_logged_once_per_process(self):
         rid = phonelib.new_request("s1", options=["Allow", "Deny"], message_id=1)
         for uid in (1, 2):  # two skewed drops, one diagnostic
@@ -335,6 +347,20 @@ class TestWaitForReply(BrokerTestCase):
         self.assertEqual(out, "hi")
         polls = [c for c in self.fake.calls if c[0] == "getUpdates"]
         self.assertEqual(polls[0][1]["offset"], "501")
+
+    def test_409_conflict_logs_distinct_diagnostic_once(self):
+        # a second getUpdates consumer (webhook / other machine) is a setup
+        # problem the user can fix; say so explicitly, once per process
+        rid = phonelib.new_request("s1", message_id=1)
+        self.fake.script["getUpdates"] = [
+            phonelib.TelegramError("getUpdates: conflict", code=409),
+            phonelib.TelegramError("getUpdates: conflict", code=409),
+            [upd_message(1, 100, "hi")]]
+        out = phonelib.wait_for_reply(rid, 12, cfg=self.cfg, tg=self.tg)
+        self.assertEqual(out, "hi")
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertEqual(log.count("another consumer"), 1)
+        self.assertEqual(log.count("poll failed"), 2)
 
     def test_fatal_401_gives_up_immediately(self):
         # revoked/wrong token: grinding the deadline is pointless
