@@ -107,6 +107,37 @@ class TestReplies(HookStopTestCase):
         self.enable()
         self.assert_silent(self.run_hook(reply="__timeout__"))
 
+    def test_autopunctuated_acks_let_session_idle(self):
+        # mobile keyboards auto-capitalize and auto-punctuate: "Ok." must
+        # not burn a phone round-trip as a spurious instruction
+        self.enable()
+        for reply in ("Ok.", "ok!", "kk", "Sounds good!", "Thanks!",
+                      "perfect...", "Great,", "sounds  good"):
+            with self.subTest(reply=reply):
+                self.assert_silent(self.run_hook(reply=reply))
+
+    def test_pure_ack_emoji_lets_session_idle(self):
+        self.enable()
+        for reply in ("\U0001f44d\U0001f44d", "\U0001f44c",
+                      "\U0001f64f", "\U0001f44d \U0001f64f"):
+            with self.subTest(reply=reply):
+                self.assert_silent(self.run_hook(reply=reply))
+
+    def test_ack_prefix_with_instruction_still_forwards(self):
+        # false-negative bias: "ok, but ..." is an instruction, not an ack
+        # (the comma is not trailing), and must be forwarded verbatim
+        self.enable()
+        p = self.run_hook(reply="ok, but also update the readme")
+        self.assertIn("ok, but also update the readme", self.block_reason(p))
+
+    def test_overlong_reply_truncated_with_marker(self):
+        self.enable()
+        p = self.run_hook(reply="x" * 5000)
+        reason = self.block_reason(p)
+        self.assertTrue(reason.endswith(" …[truncated]"), reason[-40:])
+        self.assertLess(len(reason), 4100)
+        self.assertIn("x" * 3980, reason)
+
 
 class TestMessageShape(HookStopTestCase):
     def test_question_carries_summary_hint_no_buttons(self):

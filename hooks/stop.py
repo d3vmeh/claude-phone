@@ -26,9 +26,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 HOOK_TIMEOUT_MARGIN = 30
 _MAX_WAIT = 570 - HOOK_TIMEOUT_MARGIN  # 540s
 
-# replies meaning "nothing more to do": let the session go idle
-_ACK = {"ok", "k", "okay", "done", "stop", "\U0001f44d", "thanks",
-        "thank you", ""}
+# replies meaning "nothing more to do": let the session go idle. Matched
+# after normalization (see is_ack) because mobile keyboards auto-capitalize
+# and auto-punctuate ("Ok.", "Sounds good!").
+_ACK = {"ok", "okay", "k", "kk", "kkk", "done", "stop", "thanks",
+        "thank you", "thx", "ty", "nice", "cool", "good", "sounds good",
+        "great", "perfect", "\U0001f44d", "\U0001f44c", "\U0001f64f", ""}
+_ACK_EMOJI = {"\U0001f44d", "\U0001f44c", "\U0001f64f"}  # 👍 👌 🙏
+_TRAILING_PUNCT = ".!?…, "
+
+
+def is_ack(reply):
+    """True when a (stripped) phone reply is a casual acknowledgment rather
+    than an instruction.
+
+    Bias to false negatives: an unrecognized ack merely gets forwarded as a
+    harmless instruction, but an instruction swallowed as an ack would be
+    lost — so only TRAILING punctuation is stripped ("ok, but ..." never
+    matches) and only messages made ENTIRELY of ack emoji count as emoji
+    acks.
+    """
+    norm = " ".join(reply.lower().split())  # casefold + collapse whitespace
+    if norm.rstrip(_TRAILING_PUNCT) in _ACK:
+        return True
+    compact = norm.replace(" ", "")
+    return bool(compact) and all(c in _ACK_EMOJI for c in compact)
 
 
 def main():
@@ -76,14 +98,17 @@ def main():
         return  # timeout or soft failure: session idles
 
     norm = reply.strip()
-    if norm.lower() in _ACK:
+    if is_ack(norm):
         return  # acknowledged; nothing more to do
 
-    # the reply IS the next prompt, so keep it verbatim; the 4000-char cap
-    # is purely defensive against a pathological message
+    # the reply IS the next prompt, so forward the ORIGINAL text verbatim
+    # (never the ack-normalized form); the cap is purely defensive against
+    # a pathological message, and truncation must be visible to Claude
+    if len(norm) > 4000:
+        norm = norm[:3980] + " …[truncated]"
     print(json.dumps({"decision": "block",
                       "reason": "The user replied from their phone with the "
-                                f"next instruction: {norm[:4000]}"}))
+                                f"next instruction: {norm}"}))
 
 
 if __name__ == "__main__":
