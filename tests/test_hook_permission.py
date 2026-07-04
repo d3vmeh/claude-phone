@@ -104,19 +104,31 @@ class TestDecisions(HookPermissionTestCase):
         self.enable()
         self.assertEqual(self.decision(self.run_hook(reply="yes")), "allow")
 
-    def test_timeout_falls_back_to_ask(self):
+    def test_timeout_falls_back_to_native_prompt_silently(self):
+        # the PermissionRequest contract defines only behavior allow/deny;
+        # "no opinion" is exit 0 with NO output, which lets Claude Code fall
+        # back to its native terminal prompt
         self.enable()
-        self.assertEqual(self.decision(self.run_hook(reply="__timeout__")),
-                         "ask")
+        self.assert_silent(self.run_hook(reply="__timeout__"))
+        self.assertEqual(len(self.asks()), 1)  # the question WAS sent
 
-    def test_reply_env_unset_defaults_to_ask(self):
+    def test_reply_env_unset_falls_back_to_native_prompt_silently(self):
         self.enable()
-        self.assertEqual(self.decision(self.run_hook(reply=None)), "ask")
+        self.assert_silent(self.run_hook(reply=None))
+        self.assertEqual(len(self.asks()), 1)
 
-    def test_unrecognized_text_falls_back_to_ask(self):
+    def test_unrecognized_text_falls_back_to_native_prompt_silently(self):
         self.enable()
-        self.assertEqual(self.decision(self.run_hook(reply="maybe later")),
-                         "ask")
+        self.assert_silent(self.run_hook(reply="maybe later"))
+        self.assertEqual(len(self.asks()), 1)
+
+    def test_ok_reply_falls_back_silently_never_allows(self):
+        # "ok" is the Stop hook's idle ack; a cross-session "ok" meant for a
+        # Stop question can be routed to a newer permission pending, so it
+        # must NOT count as an allow — fall back to the native prompt
+        self.enable()
+        self.assert_silent(self.run_hook(reply="ok"))
+        self.assertEqual(len(self.asks()), 1)
 
 
 class TestMessageShape(HookPermissionTestCase):

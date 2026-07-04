@@ -72,11 +72,14 @@ def main():
     if not isinstance(data, dict):
         return
 
-    # A blocked stop makes Claude continue, and its NEXT stop re-fires this
-    # hook with stop_hook_active=true; asking the phone again would loop
-    # forever. Must precede the active() check and any Telegram traffic.
-    if data.get("stop_hook_active"):
-        return
+    # stop_hook_active=true only means "this stop follows a stop-hook
+    # block", NOT "we are looping": it is deliberately ignored so the
+    # phone conversation can run for multiple rounds. The loop is bounded
+    # anyway: (a) every block we emit requires a fresh human reply — no
+    # reply means ask() times out and we allow the stop (session idles);
+    # (b) Claude Code itself force-ends the loop after 8 consecutive
+    # stop-hook blocks. So bailing here would kill round 2+ of the remote
+    # workflow without preventing anything.
 
     sid = data.get("session_id", "")
     cfg = phonelib.load_config()

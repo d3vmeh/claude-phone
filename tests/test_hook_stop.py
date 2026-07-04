@@ -53,14 +53,25 @@ class HookStopTestCase(HookSubprocessTestCase):
 
 
 class TestFastPaths(HookStopTestCase):
-    def test_stop_hook_active_silent_and_no_ask(self):
-        # even fully enabled+configured: a blocked stop re-fires this hook
-        # with stop_hook_active=true, and asking again would loop forever
+    def test_stop_hook_active_behaves_like_inactive(self):
+        # stop_hook_active=true just means "this stop follows a stop-hook
+        # block"; each of our blocks required a fresh human reply, so it is
+        # NOT a loop signal — round 2+ of the remote conversation must still
+        # ask the phone and may block again
         self.enable()
         p = self.run_hook(stdin=self.payload(stop_hook_active=True),
                           reply="keep going")
+        self.assertIn("keep going", self.block_reason(p))
+        self.assertEqual(len(self.asks()), 1)
+
+    def test_stop_hook_active_timeout_idles_silently(self):
+        # the loop terminates when the user stops replying: timeout under
+        # stop_hook_active=true allows the stop (session idles)
+        self.enable()
+        p = self.run_hook(stdin=self.payload(stop_hook_active=True),
+                          reply="__timeout__")
         self.assert_silent(p)
-        self.assertFalse((phonelib.data_dir() / "fake_asks.jsonl").exists())
+        self.assertEqual(len(self.asks()), 1)
 
     def test_mode_off_silent_no_ask(self):
         # configured but never enabled

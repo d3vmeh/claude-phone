@@ -26,6 +26,22 @@ from pathlib import Path
 # plugin root importable regardless.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _mcp_available(root=None):
+    """True when the MCP server the deny redirects to actually exists.
+
+    The deny reason points Claude at mcp__phone__ask_on_phone; if
+    mcp/server.py is missing (not shipped yet, or deleted by the user)
+    that tool cannot exist, and denying would leave Claude with NO way to
+    ask the user anything. Silence (terminal question proceeds) is then
+    the only safe answer.
+    """
+    return ((_PLUGIN_ROOT if root is None else Path(root))
+            / "mcp" / "server.py").exists()
+
+
 _REASON = ("Phone mode is on for this session - the user is away from the "
            "terminal. Ask this question via the mcp__phone__ask_on_phone "
            "tool instead of AskUserQuestion (pass the question text, and an "
@@ -50,6 +66,9 @@ def main():
     cfg = phonelib.load_config()
     if not phonelib.active(sid, cfg):
         return  # mode off/paused: the terminal question is the right call
+
+    if not _mcp_available():
+        return  # no ask_on_phone tool to redirect to; let the terminal ask
 
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",

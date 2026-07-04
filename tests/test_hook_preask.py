@@ -1,7 +1,12 @@
-import json, time
+import json, tempfile, time, unittest
+
+from pathlib import Path
 
 from tests.hook_util import REPO, HookSubprocessTestCase
+from hooks import pre_ask_user_question
 from lib import phonelib
+
+MCP_SERVER = REPO / "mcp" / "server.py"
 
 
 def payload(sid="sess1", **extra):
@@ -58,7 +63,34 @@ class TestSilentPaths(HookPreAskTestCase):
         self.assert_no_telegram()
 
 
+class TestMcpGate(HookPreAskTestCase):
+    """The deny points Claude at mcp__phone__ask_on_phone; it must only fire
+    when the MCP server script actually exists (Task 11 lands mcp/server.py,
+    and a user could delete it)."""
+
+    def test_mcp_available_false_on_empty_root(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertFalse(pre_ask_user_question._mcp_available(Path(root)))
+
+    def test_mcp_available_true_when_server_script_exists(self):
+        with tempfile.TemporaryDirectory() as root:
+            mcp = Path(root) / "mcp"
+            mcp.mkdir()
+            (mcp / "server.py").write_text("# stub\n")
+            self.assertTrue(pre_ask_user_question._mcp_available(Path(root)))
+
+    @unittest.skipIf(MCP_SERVER.exists(),
+                     "mcp/server.py present; the deny path is live instead")
+    def test_mcp_absent_stays_silent_even_when_active(self):
+        # without the MCP server, denying would leave Claude with NO way to
+        # ask the user anything; the terminal question must proceed
+        self.enable()
+        self.assert_silent(self.run_hook())
+        self.assert_no_telegram()
+
+
 class TestDeny(HookPreAskTestCase):
+    @unittest.skipUnless(MCP_SERVER.exists(), "mcp/server.py lands in Task 11")
     def test_active_denies_with_redirect_reason(self):
         self.enable()
         proc = self.run_hook()
@@ -71,6 +103,7 @@ class TestDeny(HookPreAskTestCase):
                       hso["permissionDecisionReason"])
         self.assert_no_telegram()
 
+    @unittest.skipUnless(MCP_SERVER.exists(), "mcp/server.py lands in Task 11")
     def test_deny_is_fast_no_network_waits(self):
         self.enable()
         start = time.monotonic()

@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """PermissionRequest hook: forward Claude Code permission prompts to the
-phone via Telegram and translate the reply into an allow/deny/ask decision.
+phone via Telegram and translate the reply into an allow/deny decision (or
+no opinion, which falls back to the native terminal prompt).
 
 Contract with Claude Code:
 - JSON payload on stdin (session_id, cwd, tool_name, tool_input, ...).
 - Printing {"hookSpecificOutput": {"hookEventName": "PermissionRequest",
-  "decision": {"behavior": ...}}} decides the request.
+  "decision": {"behavior": ...}}} decides the request; the ONLY defined
+  behaviors are "allow" and "deny".
 - Exit 0 with NO output = no opinion (native permission flow untouched).
+  Timeouts and unrecognized replies take this path: there is no "ask"
+  behavior in the contract, so falling back to the terminal prompt means
+  printing nothing at all.
 
 Fail-open everywhere: a crashing hook can break the user's session, so any
 problem at all means exit 0 silently.
@@ -18,7 +23,11 @@ from pathlib import Path
 # plugin root importable regardless.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-_ALLOW = {"allow", "yes", "y", "approve", "ok"}
+# no "ok" here: it is the Stop hook's idle ack, and a cross-session "ok"
+# meant for a Stop question can be routed to a newer permission pending —
+# it must never silently allow a tool. Unrecognized replies fall back to
+# the native terminal prompt instead.
+_ALLOW = {"allow", "yes", "y", "approve"}
 _DENY = {"deny", "no", "n", "reject", "block"}
 
 # hooks.json wires WIRED_TIMEOUT seconds for this hook; stay under it.
@@ -105,9 +114,11 @@ def main():
     elif norm in _DENY:
         behavior = "deny"
     else:
-        # timeout, unrecognized text, or any soft failure: fall back to the
-        # terminal prompt. NEVER auto-allow.
-        behavior = "ask"
+        # timeout, unrecognized text, or any soft failure: print NOTHING so
+        # Claude Code falls back to the native terminal prompt ("no opinion"
+        # per the contract; "ask" is not a defined behavior). NEVER
+        # auto-allow.
+        return
 
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PermissionRequest",
