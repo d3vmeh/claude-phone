@@ -17,8 +17,12 @@ HOOKS_JSON = REPO / "hooks" / "hooks.json"
 PLUGIN_JSON = REPO / ".claude-plugin" / "plugin.json"
 MARKETPLACE_JSON = REPO / ".claude-plugin" / "marketplace.json"
 
-# path after ${CLAUDE_PLUGIN_ROOT}/ inside a double-quoted command string
-_PLUGIN_PATH_RE = re.compile(r"\$\{CLAUDE_PLUGIN_ROOT\}/([^\"]+)")
+# the events this plugin wires; guards accidental event-name typos/renames
+EXPECTED_EVENTS = frozenset(
+    {"PermissionRequest", "Stop", "PostToolUseFailure", "PreToolUse"})
+
+# path after ${CLAUDE_PLUGIN_ROOT}/ in an exec-form args entry
+_PLUGIN_PATH_RE = re.compile(r"^\$\{CLAUDE_PLUGIN_ROOT\}/(.+)$")
 
 
 def load(path):
@@ -63,19 +67,27 @@ class CommandWiringTest(unittest.TestCase):
     def setUp(self):
         self.cfg = load(HOOKS_JSON)
 
-    def test_every_command_is_python3_with_quoted_path(self):
+    def test_event_names_are_exactly_the_expected_set(self):
+        self.assertEqual(set(self.cfg["hooks"]), EXPECTED_EVENTS)
+
+    def test_every_command_is_exec_form_python3(self):
+        # exec form (command + args array): no shell quoting pitfalls when
+        # ${CLAUDE_PLUGIN_ROOT} contains spaces
         for event, _block, hook in hook_entries(self.cfg):
             self.assertEqual(hook["type"], "command", event)
-            self.assertTrue(hook["command"].startswith('python3 "'),
-                            f"{event}: command must be python3 with a "
-                            f"double-quoted path: {hook['command']!r}")
+            self.assertEqual(hook["command"], "python3",
+                             f"{event}: exec form requires bare python3, "
+                             f"got {hook['command']!r}")
+            self.assertIsInstance(hook.get("args"), list, event)
+            self.assertEqual(len(hook["args"]), 1, event)
 
     def test_every_command_references_existing_hook_script(self):
         for event, _block, hook in hook_entries(self.cfg):
-            m = _PLUGIN_PATH_RE.search(hook["command"])
+            arg = hook["args"][0]
+            m = _PLUGIN_PATH_RE.match(arg)
             self.assertIsNotNone(
-                m, f"{event}: no ${{CLAUDE_PLUGIN_ROOT}} path in "
-                   f"{hook['command']!r}")
+                m, f"{event}: args[0] must be a ${{CLAUDE_PLUGIN_ROOT}} "
+                   f"path, got {arg!r}")
             rel = m.group(1)
             self.assertTrue(rel.startswith("hooks/"),
                             f"{event}: script outside hooks/: {rel}")
@@ -83,7 +95,7 @@ class CommandWiringTest(unittest.TestCase):
                             f"{event}: {rel} does not exist in the repo")
 
     def test_scripts_and_wiring_match_one_to_one(self):
-        wired = [_PLUGIN_PATH_RE.search(h["command"]).group(1)
+        wired = [_PLUGIN_PATH_RE.match(h["args"][0]).group(1)
                  for _e, _b, h in hook_entries(self.cfg)]
         self.assertEqual(len(wired), len(set(wired)),
                          f"script wired more than once: {wired}")
@@ -109,12 +121,17 @@ class TimeoutInvariantTest(unittest.TestCase):
 
     def test_permission_request_timeouts(self):
         self._check_module("PermissionRequest", permission_request)
-        self.assertGreater(permission_request._MAX_WAIT,
-                           phonelib._DEFAULTS["permission_timeout"])
+        # ask() can spend up to SEND_BUDGET seconds in send_message HTTP
+        # before the reply wait starts; the default wait plus that send
+        # window must still fit inside the module's wait budget
+        self.assertLessEqual(phonelib._DEFAULTS["permission_timeout"]
+                             + permission_request.SEND_BUDGET,
+                             permission_request._MAX_WAIT)
 
     def test_stop_timeouts(self):
         self._check_module("Stop", stop)
-        self.assertLessEqual(phonelib._DEFAULTS["reply_timeout"],
+        self.assertLessEqual(phonelib._DEFAULTS["reply_timeout"]
+                             + stop.SEND_BUDGET,
                              stop._MAX_WAIT)
 
 
@@ -133,6 +150,13 @@ class EventShapeTest(unittest.TestCase):
         self.assertEqual(blocks[0]["matcher"], "AskUserQuestion")
         hook = single_hook(self.cfg, "PreToolUse")
         self.assertLessEqual(hook["timeout"], 30)
+
+    def test_blocking_hooks_are_not_async(self):
+        # PermissionRequest and Stop must block: an async run would let
+        # Claude Code proceed without the phone decision/reply
+        for event in ("PermissionRequest", "Stop"):
+            hook = single_hook(self.cfg, event)
+            self.assertIsNot(hook.get("async"), True, event)
 
 
 class McpServerConfigTest(unittest.TestCase):

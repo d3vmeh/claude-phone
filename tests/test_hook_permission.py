@@ -76,12 +76,13 @@ class TestDecisions(HookPermissionTestCase):
         self.assertEqual(asks[0]["timeout"], 300)  # default permission_timeout
 
     def test_permission_timeout_clamped_to_hook_budget(self):
-        # hooks.json kills the hook at 570s; a user-set permission_timeout of
-        # 900 must be clamped so the wait ends before the SIGKILL
+        # hooks.json kills the hook at 570s and ask() can burn up to 45s in
+        # send_message before the wait starts; a user-set permission_timeout
+        # of 900 must be clamped so the wait still ends before the SIGKILL
         self.enable(permission_timeout=900)
         p = self.run_hook(reply="Allow")
         self.assertEqual(self.decision(p), "allow")
-        self.assertLessEqual(self.asks()[0]["timeout"], 540)
+        self.assertLessEqual(self.asks()[0]["timeout"], 495)
         log = (phonelib.data_dir() / "error.log").read_text()
         self.assertIn("clamp", log)
 

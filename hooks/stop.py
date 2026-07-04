@@ -27,6 +27,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 WIRED_TIMEOUT = 570
 HOOK_TIMEOUT_MARGIN = 30
 _MAX_WAIT = WIRED_TIMEOUT - HOOK_TIMEOUT_MARGIN  # 540s
+# ask() sends the Telegram message BEFORE its reply wait starts, and that
+# HTTP call can take up to ~40s (phonelib's _http_timeout); reserve it so
+# send-time + wait-time still fits inside _MAX_WAIT.
+SEND_BUDGET = 45
 
 # replies meaning "nothing more to do": let the session go idle. Matched
 # after normalization (see is_ack) because mobile keyboards auto-capitalize
@@ -88,12 +92,15 @@ def main():
                "Reply with the next instruction, or 'ok' to leave the "
                "session idle.")
 
+    # clamp below _MAX_WAIT minus the pre-wait send window: ask() may burn
+    # SEND_BUDGET seconds sending the message before the reply wait starts
     timeout = cfg["reply_timeout"]
-    if timeout > _MAX_WAIT:
+    cap = _MAX_WAIT - SEND_BUDGET
+    if timeout > cap:
         phonelib.log_error(f"reply_timeout {timeout} clamped to "
-                           f"{_MAX_WAIT}s (hooks.json kills the hook at "
-                           f"{WIRED_TIMEOUT}s)")
-        timeout = _MAX_WAIT
+                           f"{cap}s (hooks.json kills the hook at "
+                           f"{WIRED_TIMEOUT}s, minus the send budget)")
+        timeout = cap
 
     # no buttons: free text is the expected answer here
     reply = phonelib.ask(sid, message, options=None, timeout=timeout, cfg=cfg)

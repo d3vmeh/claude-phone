@@ -151,7 +151,9 @@ class TestMessageShape(HookStopTestCase):
         self.assertIn("Reply with the next instruction", asks[0]["text"])
         self.assertIn("[myproj]", asks[0]["text"])
         self.assertIsNone(asks[0]["options"])  # free text expected
-        self.assertLessEqual(asks[0]["timeout"], 540)
+        # default reply_timeout must fit under the clamp cap (495 = 540
+        # wait budget minus the 45s pre-wait send window)
+        self.assertLessEqual(asks[0]["timeout"], 495)
 
     def test_missing_transcript_still_asks_with_placeholder(self):
         self.enable()
@@ -171,11 +173,12 @@ class TestMessageShape(HookStopTestCase):
         self.assertIn("(no summary available)", self.asks()[0]["text"])
 
     def test_reply_timeout_clamped_to_hook_budget(self):
-        # hooks.json kills the hook at 570s; a user-set reply_timeout of 900
-        # must be clamped so the wait ends before the SIGKILL
+        # hooks.json kills the hook at 570s and ask() can burn up to 45s in
+        # send_message before the wait starts; a user-set reply_timeout of
+        # 900 must be clamped so the wait still ends before the SIGKILL
         self.enable(reply_timeout=900)
         p = self.run_hook(reply="ok")
         self.assert_silent(p)
-        self.assertLessEqual(self.asks()[0]["timeout"], 540)
+        self.assertLessEqual(self.asks()[0]["timeout"], 495)
         log = (phonelib.data_dir() / "error.log").read_text()
         self.assertIn("clamp", log)

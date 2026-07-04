@@ -4,8 +4,11 @@ from pathlib import Path
 
 API_BASE = "https://api.telegram.org"
 
+# reply_timeout 480 (not 540): the Stop hook's wait budget is 540s and up
+# to ~45s of it can go to the send_message HTTP call before the reply wait
+# even starts, so the default wait must leave that headroom.
 _DEFAULTS = {"bot_token": None, "chat_id": None,
-             "permission_timeout": 300, "reply_timeout": 540,
+             "permission_timeout": 300, "reply_timeout": 480,
              "error_alert_interval": 120}
 
 def data_dir():
@@ -555,7 +558,7 @@ def prune_stale(cfg):
     days (never the global flag). Poisoned state files are removed
     everywhere."""
     now = time.time()
-    horizon = 2 * cfg.get("reply_timeout", 540)
+    horizon = 2 * cfg.get("reply_timeout", _DEFAULTS["reply_timeout"])
     _prune_pending(_pending_dir().glob("*.json"), horizon, now)
     sess = data_dir() / "sessions"
     if sess.is_dir():

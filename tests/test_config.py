@@ -7,7 +7,7 @@ class TestConfig(PhonelibTestCase):
         self.assertIsNone(cfg["bot_token"])
         self.assertIsNone(cfg["chat_id"])
         self.assertEqual(cfg["permission_timeout"], 300)
-        self.assertEqual(cfg["reply_timeout"], 540)
+        self.assertEqual(cfg["reply_timeout"], 480)
 
     def test_save_and_reload_roundtrip_with_600_perms(self):
         cfg = phonelib.load_config()
@@ -31,7 +31,7 @@ class TestConfig(PhonelibTestCase):
         (phonelib.data_dir() / "config.json").write_text("[1,2,3]")
         cfg = phonelib.load_config()  # must not raise
         self.assertIsNone(cfg["bot_token"])
-        self.assertEqual(cfg["reply_timeout"], 540)
+        self.assertEqual(cfg["reply_timeout"], 480)
         log = (phonelib.data_dir() / "error.log").read_text()
         self.assertIn("config.json", log)
 
@@ -98,7 +98,7 @@ class TestConfig(PhonelibTestCase):
              "reply_timeout": "soon", "permission_timeout": None}))
         cfg = phonelib.load_config()
         self.assertIsNone(cfg["chat_id"])
-        self.assertEqual(cfg["reply_timeout"], 540)
+        self.assertEqual(cfg["reply_timeout"], 480)
         self.assertEqual(cfg["permission_timeout"], 300)
         log = (phonelib.data_dir() / "error.log").read_text()
         self.assertEqual(log.count("chat_id"), 1)

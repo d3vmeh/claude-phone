@@ -28,6 +28,10 @@ _DENY = {"deny", "no", "n", "reject", "block"}
 WIRED_TIMEOUT = 570
 HOOK_TIMEOUT_MARGIN = 30
 _MAX_WAIT = WIRED_TIMEOUT - HOOK_TIMEOUT_MARGIN  # 540s
+# ask() sends the Telegram message BEFORE its reply wait starts, and that
+# HTTP call can take up to ~40s (phonelib's _http_timeout); reserve it so
+# send-time + wait-time still fits inside _MAX_WAIT.
+SEND_BUDGET = 45
 
 
 def summarize_tool_input(tool_name, tool_input):
@@ -80,12 +84,15 @@ def main():
     tool_name = data.get("tool_name") or "?"
     detail = summarize_tool_input(tool_name, data.get("tool_input"))[:1000]
 
+    # clamp below _MAX_WAIT minus the pre-wait send window: ask() may burn
+    # SEND_BUDGET seconds sending the message before the reply wait starts
     timeout = cfg["permission_timeout"]
-    if timeout > _MAX_WAIT:
+    cap = _MAX_WAIT - SEND_BUDGET
+    if timeout > cap:
         phonelib.log_error(f"permission_timeout {timeout} clamped to "
-                           f"{_MAX_WAIT}s (hooks.json kills the hook at "
-                           f"{WIRED_TIMEOUT}s)")
-        timeout = _MAX_WAIT
+                           f"{cap}s (hooks.json kills the hook at "
+                           f"{WIRED_TIMEOUT}s, minus the send budget)")
+        timeout = cap
 
     message = (f"\U0001f510 {phonelib.project_tag(data.get('cwd'))} "
                f"Claude wants to run {tool_name}:\n{detail}")
