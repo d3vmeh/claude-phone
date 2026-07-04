@@ -1,4 +1,4 @@
-import fcntl, json, threading, time
+import fcntl, json, os, threading, time
 from tests.util import PhonelibTestCase, FakeUrlopen
 from lib import phonelib
 
@@ -8,8 +8,9 @@ def configure(chat_id=100):
     phonelib.save_config(cfg)
     return phonelib.load_config()
 
-def upd_message(uid, chat, text, reply_to=None):
-    m = {"message_id": uid + 1000, "chat": {"id": chat}, "text": text}
+def upd_message(uid, chat, text, reply_to=None, date=None):
+    m = {"message_id": uid + 1000, "chat": {"id": chat}, "text": text,
+         "date": int(time.time() if date is None else date)}
     if reply_to is not None:
         m["reply_to_message"] = {"message_id": reply_to}
     return {"update_id": uid, "message": m}
@@ -94,6 +95,17 @@ class TestRouting(BrokerTestCase):
         self.assertIsNone(self.inbox_text(rid))
         self.assertTrue(self.pending_exists(rid))
         self.assertEqual(self.fake.calls, [])
+
+    def test_fresh_message_delivered(self):
+        rid = phonelib.new_request("s1")
+        phonelib.route_update(upd_message(1, 100, "yo"), self.cfg, self.tg)
+        self.assertEqual(self.inbox_text(rid), "yo")
+
+    def test_pause_with_bot_username_suffix(self):
+        self.fake.script["sendMessage"] = [{"message_id": 1}]
+        phonelib.route_update(upd_message(8, 100, "/pause@devmehbot"),
+                              self.cfg, self.tg)
+        self.assertTrue(phonelib.is_paused())
 
     def test_pause_and_resume_commands(self):
         self.fake.script["sendMessage"] = [{"message_id": 1}, {"message_id": 2}]
@@ -189,6 +201,89 @@ class TestWaitForReply(BrokerTestCase):
         self.assertIsNone(self.inbox_text(rid))
         self.assertEqual((phonelib.data_dir() / "offset").read_text(), "9")
 
+    def test_stale_backlog_message_dropped_but_offset_advances(self):
+        # first-ever poll starts at offset 0; Telegram retains 24h of
+        # backlog, which must never answer a live prompt
+        rid = phonelib.new_request("s1")
+        self.fake.script["getUpdates"] = [
+            [upd_message(4, 100, "hi", date=time.time() - 3600)]]
+        out = phonelib.wait_for_reply(rid, 2, cfg=self.cfg, tg=self.tg)
+        self.assertIsNone(out)
+        self.assertIsNone(self.inbox_text(rid))
+        self.assertEqual((phonelib.data_dir() / "offset").read_text(), "4")
+
+    def test_replayed_batch_not_delivered_to_new_pending(self):
+        rid1 = phonelib.new_request("s1")
+        backdate(rid1, 20)
+        batch = [upd_message(1, 100, "yes", date=time.time() - 10)]
+        self.fake.script["getUpdates"] = [batch]
+        self.assertEqual(
+            phonelib.wait_for_reply(rid1, 10, cfg=self.cfg, tg=self.tg), "yes")
+        # a crash between routing and offset persistence makes Telegram
+        # redeliver the same batch; it must not answer a newer request
+        rid2 = phonelib.new_request("s2")
+        fake2 = FakeUrlopen()
+        fake2.script["getUpdates"] = [batch]
+        tg2 = phonelib.Telegram("TOK", urlopen=fake2)
+        out = phonelib.wait_for_reply(rid2, 2, cfg=self.cfg, tg=tg2)
+        self.assertIsNone(out)
+        self.assertIsNone(self.inbox_text(rid2))
+
+    def test_poisoned_non_dict_state_files_cleaned_without_crash(self):
+        pending = phonelib.data_dir() / "pending"
+        pending.mkdir(exist_ok=True)
+        sess = phonelib.data_dir() / "sessions"
+        sess.mkdir(exist_ok=True)
+        inbox = phonelib.data_dir() / "inbox"
+        inbox.mkdir(exist_ok=True)
+        (pending / "x.json").write_text("[1]")
+        (sess / "sess-y.json").write_text('"str"')
+        rid = phonelib.new_request("s1")
+        (inbox / f"{rid}.json").write_text("[1]")
+        out = phonelib.wait_for_reply(rid, 2, cfg=self.cfg, tg=self.tg)
+        self.assertIsNone(out)
+        self.assertFalse((pending / "x.json").exists())
+        self.assertFalse((sess / "sess-y.json").exists())
+        self.assertFalse((inbox / f"{rid}.json").exists())
+
+    def test_broker_handoff_holder_routes_waiters_reply(self):
+        rid_a = phonelib.new_request("a")
+        rid_b = phonelib.new_request("b", message_id=77)
+        polling = threading.Event()
+
+        class HoldingFake(FakeUrlopen):
+            """Every getUpdates blocks 1.5s, like a real long poll, so the
+            holder keeps the flock for the whole test window."""
+            def __call__(self, req, timeout=None):
+                if req.full_url.endswith("getUpdates"):
+                    polling.set()
+                    time.sleep(1.5)
+                return super().__call__(req, timeout=timeout)
+
+        fake_a = HoldingFake()
+        fake_a.script["getUpdates"] = [[upd_message(1, 100, "handed off",
+                                                    reply_to=77)]]
+        tg_a = phonelib.Telegram("TOK", urlopen=fake_a)
+        errors = []
+
+        def waiter_a():
+            try:
+                phonelib.wait_for_reply(rid_a, 3, cfg=self.cfg, tg=tg_a)
+            except Exception as e:  # surface thread failures in the test
+                errors.append(e)
+
+        t = threading.Thread(target=waiter_a)
+        t.start()
+        try:
+            self.assertTrue(polling.wait(5))  # A holds the lock and is polling
+            out = phonelib.wait_for_reply(rid_b, 10, cfg=self.cfg, tg=self.tg)
+        finally:
+            t.join()
+        self.assertEqual(out, "handed off")
+        self.assertEqual(errors, [])
+        # B's reply arrived through A's routing; B itself never polled
+        self.assertEqual([c for c in self.fake.calls if c[0] == "getUpdates"], [])
+
 class TestPruneStale(BrokerTestCase):
     def test_prunes_old_pending_and_old_sessions(self):
         rid_old = phonelib.new_request("s1")
@@ -205,3 +300,16 @@ class TestPruneStale(BrokerTestCase):
         self.assertFalse((sess_dir / "sess-old.json").exists())
         self.assertTrue((sess_dir / "sess-fresh.json").exists())
         self.assertTrue((sess_dir / "_global.json").exists())
+
+    def test_prunes_orphaned_inbox_files(self):
+        inbox = phonelib.data_dir() / "inbox"
+        inbox.mkdir(exist_ok=True)
+        old = inbox / "orphan.json"
+        old.write_text(json.dumps({"text": "x"}))
+        t = time.time() - 3000  # > 2 * reply_timeout (1080s)
+        os.utime(old, (t, t))
+        fresh = inbox / "fresh.json"
+        fresh.write_text(json.dumps({"text": "y"}))
+        phonelib.prune_stale(self.cfg)
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())

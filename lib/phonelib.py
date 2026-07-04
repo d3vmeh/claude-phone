@@ -1,5 +1,5 @@
 """Shared library for the claude-phone plugin. Python stdlib only."""
-import fcntl, json, os, time, urllib.error, urllib.parse, urllib.request, uuid
+import errno, fcntl, json, os, time, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
 
 API_BASE = "https://api.telegram.org"
@@ -223,6 +223,8 @@ class Telegram:
 # on <data>/poll.lock becomes the poller and routes ALL updates into per-
 # request inbox files; everyone else just watches their own inbox file.
 
+_flock_warned = False  # one unexpected-flock-errno diagnostic per process
+
 def _pending_dir():
     d = data_dir() / "pending"
     try:
@@ -254,6 +256,10 @@ def set_request_message_id(rid, message_id):
     except (ValueError, OSError):
         return
     entry["message_id"] = message_id
+    # re-check just before writing: _deliver may have consumed (unlinked)
+    # the request since we read it, and we must not resurrect the ghost
+    if not f.exists():
+        return
     try:
         _atomic_write(f, json.dumps(entry))
     except OSError:
@@ -299,6 +305,8 @@ def route_update(update, cfg, tg):
                 entry = json.loads((_pending_dir() / f"{rid}.json").read_text())
             except (ValueError, OSError):
                 entry = {}
+            if not isinstance(entry, dict):
+                entry = {}
             options = entry.get("options") or []
             try:
                 i = int(idx)
@@ -319,6 +327,8 @@ def route_update(update, cfg, tg):
     if not text:
         return
     cmd = text.strip().lower()
+    if cmd.startswith("/"):
+        cmd = cmd.split("@", 1)[0]  # "/pause@mybot" -> "/pause"
     if cmd in ("/pause", "/resume"):
         set_paused(cmd == "/pause")
         try:
@@ -338,7 +348,16 @@ def route_update(update, cfg, tg):
                 target = p
                 break
     if target is None:
+        # Best-effort: free text with several requests pending is inherently
+        # ambiguous; we pick the newest. reply_to and inline buttons are the
+        # precise channels — prompts should prefer those.
         target = max(pending, key=lambda p: p.get("created", 0))
+    # A message older than the request it would answer is Telegram backlog
+    # (fresh offset file, or a batch redelivered after a crash between
+    # routing and offset persistence) — never let it answer a live prompt.
+    date = msg.get("date")
+    if isinstance(date, (int, float)) and date < target.get("created", 0) - 5:
+        return
     options = target.get("options") or []
     t = text.strip()
     if t.isdigit() and options and 1 <= int(t) <= len(options):
@@ -352,25 +371,47 @@ def _read_offset():
     except (ValueError, OSError):
         return 0
 
+def _sweep_json(files, key, horizon, now):
+    """Unlink files whose <key> timestamp is older than horizon. Poisoned
+    files (non-JSON, non-dict, non-numeric timestamp) can never become
+    valid, so they are dropped too rather than left to crash every reader."""
+    for f in files:
+        try:
+            e = json.loads(f.read_text())
+        except ValueError:
+            e = None       # poisoned
+        except OSError:
+            continue       # transient; leave it alone
+        if isinstance(e, dict):
+            ts = e.get(key, now)
+            drop = not isinstance(ts, (int, float)) or now - ts > horizon
+        else:
+            drop = True
+        if drop:
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
 def prune_stale(cfg):
-    """Drop pending requests older than 2x reply_timeout and session flags
-    older than 7 days (never the global flag)."""
+    """Drop pending requests and orphaned inbox files older than 2x
+    reply_timeout, and session flags older than 7 days (never the global
+    flag). Poisoned state files are removed everywhere."""
     now = time.time()
     horizon = 2 * cfg.get("reply_timeout", 540)
-    for f in _pending_dir().glob("*.json"):
-        try:
-            if now - json.loads(f.read_text()).get("created", now) > horizon:
-                f.unlink()
-        except (ValueError, TypeError, OSError):
-            pass
+    _sweep_json(_pending_dir().glob("*.json"), "created", horizon, now)
     sess = data_dir() / "sessions"
     if sess.is_dir():
-        for f in sess.glob("sess-*.json"):  # never matches _global.json
-            try:
-                if now - json.loads(f.read_text()).get("ts", now) > 7 * 86400:
-                    f.unlink()
-            except (ValueError, TypeError, OSError):
-                pass
+        # the sess-* glob can never match _global.json
+        _sweep_json(sess.glob("sess-*.json"), "ts", 7 * 86400, now)
+    # inbox files carry no timestamp; orphans (delivered but never picked
+    # up) are swept by mtime
+    for f in _inbox_dir().glob("*.json"):
+        try:
+            if now - f.stat().st_mtime > horizon:
+                f.unlink()
+        except OSError:
+            pass
 
 def wait_for_reply(rid, timeout, cfg=None, tg=None):
     """Wait until someone (possibly us) routes a reply into our inbox.
@@ -388,7 +429,8 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
 
     def take_inbox():
         try:
-            text = json.loads(inbox.read_text()).get("text")
+            data = json.loads(inbox.read_text())
+            text = data.get("text") if isinstance(data, dict) else None
         except (ValueError, OSError):
             text = None
         try:
@@ -410,9 +452,19 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
             try:
                 fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 locked = True
-            except OSError:
-                pass
+            except OSError as e:
+                # busy is normal; anything else (e.g. ENOLCK on NFS) is
+                # worth one diagnostic line per process
+                global _flock_warned
+                if (e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK,
+                                    errno.EACCES) and not _flock_warned):
+                    _flock_warned = True
+                    log_error(f"poll.lock flock failed: {e}")
             if locked:
+                # the previous holder may have routed our reply while we
+                # waited for the lock; don't sit in a 25s long poll with it
+                if inbox.exists():
+                    continue  # finally releases; loop top returns it
                 offset = _read_offset()
                 remaining = deadline - time.time()
                 try:
@@ -425,11 +477,13 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
                     else:
                         time.sleep(2)
                     continue  # finally still releases the lock
+                # Persist the advanced offset BEFORE routing: a crash after
+                # routing but before persisting would make Telegram redeliver
+                # this batch, and the newest-pending fallback could hand a
+                # consumed answer to a different, newer request. For a
+                # permission channel, drop-not-double-deliver is the right
+                # crash semantics (the user just re-taps).
                 for u in updates:
-                    try:
-                        route_update(u, cfg, tg)
-                    except Exception as e:
-                        log_error(f"route_update failed: {e}")
                     uid = u.get("update_id") if isinstance(u, dict) else None
                     if isinstance(uid, int):
                         offset = max(offset, uid)
@@ -437,6 +491,11 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
                     _atomic_write(data_dir() / "offset", str(offset))
                 except OSError:
                     log_error("offset not persisted")
+                for u in updates:
+                    try:
+                        route_update(u, cfg, tg)
+                    except Exception as e:
+                        log_error(f"route_update failed: {e}")
         finally:
             if locked:
                 try:
