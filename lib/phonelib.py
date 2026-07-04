@@ -23,16 +23,29 @@ def _atomic_write(path, text, mode=None):
     """Write text to path atomically via a same-dir temp file + os.replace.
 
     If mode is given, the temp file is created with those permissions so the
-    final file never exists with looser ones.
+    final file never exists with looser ones. Raises OSError to the caller on
+    failure; the temp file is cleaned up on ANY exception (including
+    KeyboardInterrupt) before it propagates.
     """
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                 mode if mode is not None else 0o666)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    perm = mode if mode is not None else 0o666
+    try:
+        fd = os.open(tmp, flags, perm)
+    except FileExistsError:
+        # A stranded temp from an interrupted write (same PID, possibly a
+        # dead process whose PID was reused) would wedge every future write
+        # of this file; clear it and retry once.
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        fd = os.open(tmp, flags, perm)
     try:
         with os.fdopen(fd, "w") as f:
             f.write(text)
         os.replace(tmp, path)
-    except OSError:
+    except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
@@ -268,6 +281,15 @@ def set_request_message_id(rid, message_id):
         _atomic_write(f, json.dumps(entry))
     except OSError:
         log_error("set_request_message_id failed; not persisted")
+        return
+    # _deliver may still have won the race between the exists() check and
+    # the write above: if the answer is already in the inbox, the pending we
+    # just rewrote is a ghost that would swallow later free text — drop it.
+    if (_inbox_dir() / f"{rid}.json").exists():
+        try:
+            f.unlink()
+        except OSError:
+            pass
 
 def cancel_request(rid):
     """Drop a request's pending entry and any reply already routed for it.
@@ -431,6 +453,17 @@ def prune_stale(cfg):
                 f.unlink()
         except OSError:
             pass
+    # stray atomic-write temps: a crash between open and replace leaves a
+    # .<name>.<pid>.tmp behind; sweep anything older than an hour
+    for d in (data_dir(), _pending_dir(), _inbox_dir(), data_dir() / "sessions"):
+        if not d.is_dir():
+            continue
+        for f in d.glob(".*.tmp"):
+            try:
+                if now - f.stat().st_mtime > 3600:
+                    f.unlink()
+            except OSError:
+                pass
 
 def wait_for_reply(rid, timeout, cfg=None, tg=None):
     """Wait until someone (possibly us) routes a reply into our inbox.
@@ -444,7 +477,10 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
     prune_stale(cfg)
     inbox = _inbox_dir() / f"{rid}.json"
     lock_path = data_dir() / "poll.lock"
-    deadline = time.time() + timeout
+    # deadline math is monotonic so wall-clock jumps (NTP, DST, manual set)
+    # can neither stretch nor cut the wait; message-date vs pending-created
+    # comparisons stay wall-clock because they cross processes
+    deadline = time.monotonic() + timeout
 
     def take_inbox():
         try:
@@ -458,7 +494,7 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
             pass
         return text
 
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         if inbox.exists():
             return take_inbox()
         locked = False
@@ -485,7 +521,7 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
                 if inbox.exists():
                     continue  # finally releases; loop top returns it
                 offset = _read_offset()
-                remaining = deadline - time.time()
+                remaining = deadline - time.monotonic()
                 try:
                     updates = tg.get_updates(
                         offset + 1, timeout=min(25, max(1, int(remaining))))
@@ -509,7 +545,13 @@ def wait_for_reply(rid, timeout, cfg=None, tg=None):
                 try:
                     _atomic_write(data_dir() / "offset", str(offset))
                 except OSError:
-                    log_error("offset not persisted")
+                    # Routing an unacked batch would let Telegram replay it
+                    # into pendings that already consumed it (double
+                    # delivery). Drop the whole batch instead; it will be
+                    # redelivered on the next successful poll.
+                    log_error("offset not persisted; batch not routed")
+                    time.sleep(1)
+                    continue  # finally still releases the lock
                 for u in updates:
                     try:
                         route_update(u, cfg, tg)

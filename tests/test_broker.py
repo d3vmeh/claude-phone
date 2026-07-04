@@ -309,6 +309,99 @@ class TestWaitForReply(BrokerTestCase):
         # B's reply arrived through A's routing; B itself never polled
         self.assertEqual([c for c in self.fake.calls if c[0] == "getUpdates"], [])
 
+class TestCrashSemantics(BrokerTestCase):
+    def test_offset_persist_failure_defers_routing_until_persisted(self):
+        # drop-not-double-deliver: if the advanced offset cannot be persisted
+        # the batch must NOT be routed (Telegram will redeliver it; a routed-
+        # but-unacked batch could be replayed into an older live pending)
+        rid = phonelib.new_request("s1", message_id=1)
+        batch = [upd_message(1, 100, "yes")]
+        inbox_at_poll = []
+        outer = self
+
+        class RecordingFake(FakeUrlopen):
+            def __call__(self, req, timeout=None):
+                if req.full_url.endswith("getUpdates"):
+                    inbox_at_poll.append(outer.inbox_text(rid))
+                return super().__call__(req, timeout=timeout)
+
+        fake = RecordingFake()
+        fake.script["getUpdates"] = [batch, batch]  # unacked batch redelivered
+        tg = phonelib.Telegram("TOK", urlopen=fake)
+        real = phonelib._atomic_write
+        state = {"failed": False}
+
+        def flaky(path, text, mode=None):
+            if path.name == "offset" and not state["failed"]:
+                state["failed"] = True
+                raise PermissionError(13, "simulated offset write failure")
+            return real(path, text, mode)
+
+        phonelib._atomic_write = flaky
+        try:
+            out = phonelib.wait_for_reply(rid, 10, cfg=self.cfg, tg=tg)
+        finally:
+            phonelib._atomic_write = real
+        self.assertEqual(out, "yes")
+        self.assertTrue(state["failed"])
+        # nothing was routed while offset persistence was broken: at both
+        # polls (initial + redelivery) the inbox was still empty
+        self.assertEqual(inbox_at_poll, [None, None])
+        log = (phonelib.data_dir() / "error.log").read_text()
+        self.assertIn("offset not persisted", log)
+
+    def test_set_message_id_losing_race_with_deliver_leaves_no_ghost(self):
+        # interleaving: _deliver consumes the pending after set_request_
+        # message_id's exists() check but before its write; the rewritten
+        # pending is a ghost that would swallow later free text
+        rid = phonelib.new_request("s1", options=["Yes", "No"])
+        real = phonelib._atomic_write
+
+        def racy(path, text, mode=None):
+            if path.parent.name == "pending":
+                phonelib._atomic_write = real  # interleave only once
+                phonelib._deliver(rid, "Yes")
+            return real(path, text, mode)
+
+        phonelib._atomic_write = racy
+        try:
+            phonelib.set_request_message_id(rid, 42)
+        finally:
+            phonelib._atomic_write = real
+        self.assertEqual(self.inbox_text(rid), "Yes")
+        self.assertFalse(self.pending_exists(rid))
+
+    def test_wait_deadline_uses_monotonic_clock(self):
+        # a backward wall-clock jump mid-wait must not stretch the deadline
+        rid = phonelib.new_request("s1")
+        real_time = time
+        calls = {"n": 0}
+
+        class SkewedTime:
+            def time(self):
+                calls["n"] += 1
+                return real_time.time() - (5 if calls["n"] > 2 else 0)
+
+            def monotonic(self):
+                return real_time.monotonic()
+
+            def sleep(self, s):
+                real_time.sleep(s)
+
+            def strftime(self, *a, **k):
+                return real_time.strftime(*a, **k)
+
+        phonelib.time = SkewedTime()
+        try:
+            start = real_time.monotonic()
+            out = phonelib.wait_for_reply(rid, 1, cfg=self.cfg, tg=self.tg)
+            elapsed = real_time.monotonic() - start
+        finally:
+            phonelib.time = real_time
+        self.assertIsNone(out)
+        self.assertLess(elapsed, 3)
+
+
 class TestCancelRequest(BrokerTestCase):
     def test_removes_pending_and_inbox(self):
         rid = phonelib.new_request("s1")

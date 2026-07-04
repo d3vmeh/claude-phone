@@ -72,6 +72,56 @@ class TestConfig(PhonelibTestCase):
         # read paths must also stay safe when sessions dir could not be created
         self.assertFalse(phonelib.is_enabled("s"))
 
+class TestAtomicWrite(PhonelibTestCase):
+    def test_stranded_same_pid_temp_cleared_and_write_succeeds(self):
+        import os
+        target = phonelib.data_dir() / "offset"
+        tmp = target.with_name(f".offset.{os.getpid()}.tmp")
+        tmp.write_text("stale")  # e.g. a dead process that had our PID
+        phonelib._atomic_write(target, "42")
+        self.assertEqual(target.read_text(), "42")
+        self.assertFalse(tmp.exists())
+
+    def test_keyboard_interrupt_mid_write_cleans_temp_and_propagates(self):
+        import os
+        target = phonelib.data_dir() / "offset"
+        real = os.replace
+
+        def boom(*a, **k):
+            raise KeyboardInterrupt
+
+        os.replace = boom
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                phonelib._atomic_write(target, "42")
+        finally:
+            os.replace = real
+        self.assertEqual(list(phonelib.data_dir().glob(".*.tmp")), [])
+        self.assertFalse(target.exists())
+
+    def test_prune_stale_sweeps_old_stray_temps_everywhere(self):
+        import os, time
+        d = phonelib.data_dir()
+        dirs = [d, d / "pending", d / "inbox", d / "sessions"]
+        for sub in dirs[1:]:
+            sub.mkdir(exist_ok=True)
+        old = time.time() - 7200
+        stale, fresh = [], []
+        for i, sub in enumerate(dirs):
+            f = sub / f".x{i}.json.12345.tmp"
+            f.write_text("junk")
+            os.utime(f, (old, old))
+            stale.append(f)
+            g = sub / f".y{i}.json.12345.tmp"
+            g.write_text("junk")  # < 1h old: may belong to a live writer
+            fresh.append(g)
+        phonelib.prune_stale(phonelib.load_config())
+        for f in stale:
+            self.assertFalse(f.exists(), f"stale temp survived: {f}")
+        for g in fresh:
+            self.assertTrue(g.exists(), f"fresh temp swept: {g}")
+
+
 class TestSessionState(PhonelibTestCase):
     def _configure(self):
         cfg = phonelib.load_config()
