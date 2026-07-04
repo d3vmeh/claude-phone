@@ -1,0 +1,25 @@
+{
+  "name": "claude-phone",
+  "displayName": "Claude Phone",
+  "version": "0.1.0",
+  "description": "Forward permission prompts, questions, and task updates to your phone via a Telegram bot; reply from your phone.",
+  "author": { "name": "Sumeet Mehra", "email": "sumeet.mehra@gmail.com" },
+  "license": "MIT",
+  "keywords": ["telegram", "notifications", "remote", "permissions"],
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": {
+    "phone": {
+      "command": "python3",
+      "args": ["${CLAUDE_PLUGIN_ROOT}/mcp/server.py"]
+    }
+  },
+  "userConfig": {
+    "bot_token": {
+      "type": "string",
+      "title": "Telegram bot token",
+      "description": "Token from @BotFather (optional — /phone setup also works)",
+      "sensitive": true,
+      "required": false
+    }
+  }
+}

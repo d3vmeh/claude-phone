@@ -1,0 +1,11 @@
+{
+  "name": "claude-phone-marketplace",
+  "owner": { "name": "Sumeet Mehra" },
+  "plugins": [
+    {
+      "name": "claude-phone",
+      "source": "./",
+      "description": "Telegram bridge for Claude Code prompts and replies"
+    }
+  ]
+}
